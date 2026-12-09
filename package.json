@@ -2,6 +2,7 @@
   "name": "deckyplex",
   "version": "1.0.0",
   "private": true,
+  "repository": "https://github.com/opstormhq/DeckyPlex",
   "type": "module",
   "scripts": {
     "build": "rollup -c",
