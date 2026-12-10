@@ -53,8 +53,6 @@ Find the `DeckyPlex-v*.zip` asset from the [latest GitHub release](https://githu
 2. Return to Gaming Mode and open **Decky → Settings → Developer**.
 3. Under **Install Plugin from ZIP File**, select **Browse**, pick the downloaded ZIP, and confirm when prompted.
 
-**Updating from v1.0.0 with DeckyHub?** If DeckyHub doesn't offer an update, use either method above to install v1.0.1 or later once. DeckyHub can then identify your installed copy and offer future updates.
-
 Open **DeckyPlex** from the Decky menu and select **Log in**. If your Plex server allows local access without signing in, enter its address under **Settings → Advanced** instead.
 
 ## Connect Plexamp
@@ -73,8 +71,6 @@ Bug fixes, controller and playback improvements, tests, and documentation are we
 
 1. Create a branch from `main` with a descriptive name such as `fix/local-library-picker` or `feature/caption-controls`. Branch names are free-form.
 2. Open a pull request into `main` and describe what changed and how you tested it. Use a PR title like `fix: preselect music libraries` for a bug fix or `feat: add caption controls` for a feature.
-
-GitHub Actions runs the full test suite on pull requests into `main`. Use a `ci:` squash-merge title for CI changes that should skip a release. For other Conventional Commit types, semantic-release bumps the patch version from the last Git tag, builds and verifies one install ZIP, and attaches it to a draft GitHub release. The new version is set in the release build. Draft notes cover changes since the latest published release and omit routine CI changes. If `main` advances before a release run checks its commit, semantic-release can include both merges in the newer run's draft. Install the draft ZIP on a Steam Deck to smoke-test it, then publish the draft from GitHub Releases.
 
 ### Build and test locally
 
