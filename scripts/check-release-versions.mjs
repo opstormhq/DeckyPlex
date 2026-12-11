@@ -7,7 +7,6 @@ const readJson = filename => JSON.parse(readFileSync(join(directory, filename), 
 try {
   const { version } = readJson('package.json');
   const lockfile = readJson('package-lock.json');
-  const manifest = readJson('.release-please-manifest.json');
 
   if (typeof version !== 'string' || !/^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/.test(version)) {
     throw new Error('package.json must contain a stable release version.');
@@ -16,7 +15,6 @@ try {
   const versions = [
     ['package-lock.json version', lockfile.version],
     ['package-lock.json root package version', lockfile.packages?.['']?.version],
-    ['.release-please-manifest.json root version', manifest['.']],
   ];
   for (const [label, fileVersion] of versions) {
     if (fileVersion !== version) {

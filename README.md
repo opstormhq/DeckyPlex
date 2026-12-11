@@ -72,8 +72,6 @@ Bug fixes, controller and playback improvements, tests, and documentation are we
 1. Create a branch from `main` with a descriptive name such as `fix/local-library-picker` or `feature/caption-controls`. Branch names are free-form.
 2. Open a pull request into `main` and describe what changed and how you tested it. Use a PR title like `fix: preselect music libraries` for a bug fix or `feat: add caption controls` for a feature.
 
-Release Please uses the title of the squash-merge commit on `main` to group fixes and features into the next release.
-
 ### Build and test locally
 
 Use Node.js 24 and Python 3.13 for local builds. Packaging also uses `pip`, `patch`, and `zip`.
