@@ -625,6 +625,13 @@ export function MediaViewer({
     void (prepared ? Promise.resolve(prepared) : fetchVideoSource(itemId, requestedQuality, mediaIndex))
       .then(result => {
         if (!active) return;
+        if (returningFromPiP.current && initialPlayback?.activeStream) {
+          if (result.server_id !== initialPlayback.serverId || result.quality !== initialPlayback.quality) {
+            throw new Error('The Plex connection changed while opening fullscreen.');
+          }
+          const stream = initialPlayback.activeStream;
+          result = { ...result, streams: [{ ...stream, proxy: stream.kind === 'hls' && !result.local_connection }] };
+        }
         const activeHls = firstSource.current ? initialPlayback?.activeHls : undefined;
         if (activeHls && result.server_id === initialPlayback?.serverId && result.quality === initialPlayback?.quality) {
           const saved = new URL(activeHls.url);
@@ -887,7 +894,7 @@ export function MediaViewer({
       }
     };
     const resumedEpisode = item.type === 'episode' && initialPosition > 0;
-    const session = (media?.local_connection || resumedEpisode || proxyHls) && !stream.manifest
+    const session = (media?.local_connection || resumedEpisode || proxyHls) && !stream.handoff_key && !stream.manifest
       && (stream.kind === 'hls' || stream.kind === 'http')
       ? new URL(url).searchParams.get('transcodeSessionId') : null;
     if (session && media?.handoff_key) {
@@ -1145,7 +1152,10 @@ export function MediaViewer({
     video.pause();
     try {
       const activeHls = activeHlsStream();
-      const reuse = activeHls ? { key: activeHls.handoff_key, manifest: activeHls.manifest } : undefined;
+      const key = stream?.handoff_key ?? media.handoff_key;
+      const url = (proxyHls && stream?.fallback_url) || stream?.url;
+      if (!key || !url) throw new Error('Could not identify the active video stream.');
+      const reuse = { key, url, manifest: activeHls?.manifest };
       await startGamePip({
         item, serverId: media.server_id, quality: media.quality || 'auto',
         position: video.currentTime, playing: wasPlaying, volume, muted, episodes: episodeQueueReady ? episodes : undefined,

@@ -156,6 +156,27 @@ test('returning from PiP waits for the paused timestamp and rejects a ten-second
   expect(errors).toEqual([]);
 });
 
+test('fullscreen to PiP and back keeps the original stream when Plex offers a different one', async ({ page }) => {
+  const errors = await openFixture(page, 'pip-roundtrip', { composition: 'store' });
+  const video = page.locator('video');
+  const popOut = page.getByRole('button', { name: 'Pop out', exact: true });
+  await expect(popOut).toBeEnabled();
+  const original = await video.evaluate(element => element.currentSrc);
+  await popOut.click();
+  await expect.poll(() => actions(page)).toContainEqual(['close viewer']);
+  const start = (await actions(page)).find(([method]) => method === 'start_game_pip');
+  expect(start[9]).toMatchObject({ key: 'fullscreen-stream', url: original });
+
+  await page.evaluate(async () => {
+    window.fixture.setPipStatus({ position: 18 });
+    await window.fixture.expandPip();
+  });
+  await expect.poll(() => video.evaluate(element => element.currentSrc)).toBe(original);
+  await expect.poll(() => video.evaluate(element => element.currentTime)).toBeGreaterThanOrEqual(17);
+  expect(await video.evaluate(element => element.currentTime)).toBeLessThan(19);
+  expect(errors).toEqual([]);
+});
+
 test('the library keeps top-row focus in the grid and restores the selected album from Play Artist', async ({ page }, info) => {
   await page.clock.install();
   const errors = await openFixture(page, 'browser');

@@ -3716,7 +3716,7 @@ class Plugin:
             if type(media_index) is not int or media_index < 0:
                 raise ValueError("Invalid video version.")
             result = await self._read_video_source(plex, settings, rating_key, quality, media_index)
-            if any(stream["kind"] == "hls" for stream in result.get("streams", [])):
+            if any(stream["kind"] != "image" for stream in result.get("streams", [])):
                 identity = self._video_source_identity(settings, self._get_plex_server_url(settings),
                                                        rating_key, quality, media_index)
                 result = {**result, "handoff_key": self._remember_video_handoff(identity, result)}
@@ -3840,24 +3840,27 @@ class Plugin:
             logger.debug("Could not read Plex episode queue error=%s", type(error).__name__)
             return []
 
-    def _find_video_handoff(self, reuse, identity, preferred_source):
+    def _find_video_handoff(self, reuse, identity):
         if not isinstance(reuse, dict) or not isinstance(reuse.get("key"), str):
             return None, None
-        manifest = reuse.get("manifest")
-        if not isinstance(manifest, str) or len(manifest) > 65536 or not manifest.lstrip("\ufeff").startswith("#EXTM3U"):
+        url = reuse.get("url")
+        if not isinstance(url, str) or not url:
             return None, None
+        manifest = reuse.get("manifest")
         saved = (self._video_handoff_sources or {}).get(reuse["key"])
         if not saved or saved[0] != identity:
             return None, None
         source = saved[1]
         for stream in source["streams"]:
-            if stream["kind"] != "hls":
+            if url not in (stream.get("url"), stream.get("fallback_url")):
                 continue
-            name = {"audio-conversion": "hls-audio", "direct-stream": "hls-copy"}.get(stream.get("mode"), "hls")
-            if preferred_source == name:
-                return source, (stream["url"], manifest.encode())
-            if preferred_source == "hls-proxy" and stream.get("fallback_url"):
-                return source, (stream["fallback_url"], manifest.encode())
+            selected = {field: stream[field] for field in ("kind", "mode") if field in stream}
+            selected["url"] = url
+            playlist = None
+            if (stream["kind"] == "hls" and isinstance(manifest, str) and len(manifest) <= 65536
+                    and manifest.lstrip("\ufeff").startswith("#EXTM3U")):
+                playlist = (url, manifest.encode())
+            return {**source, "streams": [selected]}, playlist
         return None, None
 
     async def start_game_pip(self, rating_key: str, server_id: str, quality: str, position: float,
@@ -3888,8 +3891,10 @@ class Plugin:
                 raise ValueError("Invalid video version.")
             identity = self._video_source_identity(settings, self._get_plex_server_url(settings),
                                                    rating_key, quality, media_index)
-            source, manifest = self._find_video_handoff(reuse, identity, preferred_source)
+            source, manifest = self._find_video_handoff(reuse, identity)
             if source is None:
+                if reuse is not None:
+                    return {"error": "Could not reuse the active video stream. Reopen the video and try Pop out again."}
                 source = await asyncio.wait_for(self._read_video_source(plex, settings, rating_key, quality, media_index), 18)
             if revision != self._game_video_revision or self._game_video is not previous:
                 return {"error": "The over-game video request was canceled."}
@@ -3911,16 +3916,21 @@ class Plugin:
     async def get_game_pip_resume_stream(self, video_id: str) -> Optional[Dict[str, str]]:
         video = self._game_video
         settings = _load_settings()
-        if not video or video.id != video_id or not settings["local_server_enabled"] or not video.source_identity:
+        if not video or video.id != video_id or not video.source_identity:
             return None
         if video.source_identity[:3] != (settings["selected_server_id"], settings["plex_token"], self._get_plex_server_url(settings)):
             return None
-        active = video.fullscreen_hls()
+        active = video.fullscreen_stream()
         if not active:
             return None
-        url, manifest = active
-        key = self._remember_video_handoff(video.source_identity, {"streams": [{"kind": "hls", "url": url}]})
-        return {"url": url, "manifest": manifest, "handoff_key": key}
+        stream, manifest = active
+        key = self._remember_video_handoff(video.source_identity, {
+            "streams": [stream], "duration_ms": round(video.media_duration * 1000),
+        })
+        result = {**stream, "handoff_key": key}
+        if manifest:
+            result["manifest"] = manifest
+        return result
 
     async def get_game_pip_status(self, video_id: str) -> Dict[str, Any]:
         video = self._game_video

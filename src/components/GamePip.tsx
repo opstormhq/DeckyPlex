@@ -46,6 +46,14 @@ export type ActiveVideoHls = {
   handoff_source?: string;
 };
 
+type ActiveVideoStream = {
+  kind: 'direct' | 'hls' | 'http';
+  url: string;
+  mode?: 'audio-conversion' | 'direct-stream';
+  manifest?: string;
+  handoff_key: string;
+};
+
 export interface VideoResume {
   item: VideoItem;
   serverId: string;
@@ -57,6 +65,7 @@ export interface VideoResume {
   mediaIndex?: number;
   episodes?: VideoItem[];
   activeHls?: ActiveVideoHls;
+  activeStream?: ActiveVideoStream;
   fromGamePip?: boolean;
 }
 
@@ -97,7 +106,7 @@ interface PipRequest {
   mediaIndex?: number;
   episodes?: VideoItem[];
   preferredSource?: string;
-  reuse?: { key: string; manifest: string };
+  reuse?: { key: string; url: string; manifest?: string };
 }
 
 interface GamePipStore {
@@ -329,7 +338,6 @@ async function prepareView(current: Overlay, url: string, checkActive: () => voi
   browser.SetVisible(true);
   let activated = false;
   let commitSent: number | undefined;
-  let resynced = false;
   let phase = 'waiting-for-stream';
   let statusCode = '';
   const deadline = Date.now() + 55000;
@@ -353,20 +361,19 @@ async function prepareView(current: Overlay, url: string, checkActive: () => voi
       const expected = Math.min(position, status.duration || position);
       if (status.position < expected - 0.25 || status.position > expected + elapsed + 0.25) {
         const diagnostic = `position-expected-${Math.round(expected)}-actual-${Math.round(status.position)}`;
-        if (resynced) {
-          logOverlay(current, 'failed', diagnostic);
-          throw new Error('The over-game view could not match the playback position.');
-        }
-        logOverlay(current, 'waiting', diagnostic);
-        resynced = true;
-        commitSent = undefined;
-        continue;
+        logOverlay(current, 'failed', diagnostic);
+        throw new Error('The over-game view could not match the playback position.');
       }
       current.playback = status;
       logOverlay(current, 'ready', statusCode);
       return;
-    } else if (activated && commitSent === undefined && (status.status === 'playing' || status.status === 'paused')) {
+    } else if (activated && commitSent === undefined && status.status === 'paused' && status.settled) {
       phase = 'commit';
+      const expected = Math.min(position, status.duration || position);
+      if (Math.abs(status.position - expected) > 1) {
+        logOverlay(current, 'failed', `position-expected-${Math.round(expected)}-actual-${Math.round(status.position)}`);
+        throw new Error('The over-game view could not match the playback position.');
+      }
       browser.NotifyUserActivation?.();
       commitSent = Date.now();
       if (!await control(current.id, 'commit', position, playing)) break;
@@ -578,12 +585,13 @@ export async function prepareGamePipFullscreen() {
       } while (Date.now() < deadline);
       if (playback.status !== 'paused' || !playback.settled) throw new Error('PiP did not confirm its pause position.');
     }
-    const activeHls = await call<[string], ActiveVideoHls | null>('get_game_pip_resume_stream', current.id).catch(() => null);
+    const activeStream = await call<[string], ActiveVideoStream | null>('get_game_pip_resume_stream', current.id);
     if (pipState.overlay !== current) return false;
+    if (!activeStream) throw new Error('Could not reuse the PiP stream in fullscreen.');
     const fullscreenRequest: VideoResume = {
       item: current.item, serverId: current.serverId, position: playback.position, playing: wasPlaying,
       quality: current.quality, volume: current.volume, muted: current.muted, episodes: current.episodes, mediaIndex: current.mediaIndex,
-      activeHls: activeHls ?? undefined, fromGamePip: true,
+      activeStream, fromGamePip: true,
     };
     current.playback = playback;
     stopGamePip();
