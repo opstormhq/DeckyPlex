@@ -88,6 +88,7 @@ interface PipRequest {
   serverId: string;
   quality: string;
   position: number;
+  playing: boolean;
   volume: number;
   muted: boolean;
   mediaIndex?: number;
@@ -318,13 +319,13 @@ function logOverlay(current: Overlay, event: 'attempt' | 'ready' | 'failed' | 'w
 }
 
 async function prepareView(current: Overlay, url: string, checkActive: () => void,
-  readPlayback: () => { position: number; playing: boolean }) {
+  { position, playing }: Pick<PipRequest, 'position' | 'playing'>) {
   logOverlay(current, 'attempt');
   const browser = current.view.GetBrowser();
   current.view.LoadURL(url);
   browser.SetVisible(true);
   let activated = false;
-  let commit: { position: number; playing: boolean; sent: number } | undefined;
+  let commitSent: number | undefined;
   let resynced = false;
   let phase = 'waiting-for-stream';
   let statusCode = '';
@@ -342,13 +343,12 @@ async function prepareView(current: Overlay, url: string, checkActive: () => voi
     if (status.status === 'ready' && current.composed && !activated) {
       phase = 'activate';
       browser.NotifyUserActivation?.();
-      const playback = readPlayback();
-      activated = await control(current.id, 'activate', playback.position, playback.playing);
+      activated = await control(current.id, 'activate', position, false);
       if (!activated) break;
-    } else if (commit && status.committed && (status.status === 'playing' || status.status === 'paused')) {
-      const elapsed = commit.playing ? (Date.now() - commit.sent) / 1000 : 0;
-      const expected = Math.min(commit.position, status.duration || commit.position);
-      if (status.position < expected - 3 || status.position > expected + elapsed + 3) {
+    } else if (commitSent !== undefined && status.committed && (status.status === 'playing' || status.status === 'paused')) {
+      const elapsed = playing ? (Date.now() - commitSent) / 1000 : 0;
+      const expected = Math.min(position, status.duration || position);
+      if (status.position < expected - 0.25 || status.position > expected + elapsed + 0.25) {
         const diagnostic = `position-expected-${Math.round(expected)}-actual-${Math.round(status.position)}`;
         if (resynced) {
           logOverlay(current, 'failed', diagnostic);
@@ -356,20 +356,18 @@ async function prepareView(current: Overlay, url: string, checkActive: () => voi
         }
         logOverlay(current, 'waiting', diagnostic);
         resynced = true;
-        commit = undefined;
+        commitSent = undefined;
         continue;
       }
       current.playback = status;
       logOverlay(current, 'ready', statusCode);
       return;
-    } else if (activated && !commit && (status.status === 'playing' || status.status === 'paused')) {
+    } else if (activated && commitSent === undefined && (status.status === 'playing' || status.status === 'paused')) {
       phase = 'commit';
       browser.NotifyUserActivation?.();
-      const playback = readPlayback();
-      const sent = Date.now();
-      if (!await control(current.id, 'commit', playback.position, playback.playing)) break;
+      commitSent = Date.now();
+      if (!await control(current.id, 'commit', position, playing)) break;
       checkActive();
-      commit = { ...playback, sent };
     }
     await new Promise(resolve => window.setTimeout(resolve, 400));
   }
@@ -402,8 +400,7 @@ function findCompositionHook(steam: SteamWindow): CompositionHook | undefined {
   };
 }
 
-export async function startGamePip(request: PipRequest, signal: AbortSignal,
-  readPlayback: () => { position: number; playing: boolean }) {
+export async function startGamePip(request: PipRequest, signal: AbortSignal) {
   if (pipState.starting || pipState.overlay) throw new Error('Close the over-game video before opening another one.');
   const steam = Router.WindowStore?.GamepadUIMainWindowInstance;
   if (!steam || steam.m_params?.bViaGamescope === false || typeof steam.CreateBrowserView !== 'function') {
@@ -446,7 +443,7 @@ export async function startGamePip(request: PipRequest, signal: AbortSignal,
     managed = true;
     publish();
     updateBounds(current, steam);
-    await prepareView(current, result.url, checkActive, readPlayback);
+    await prepareView(current, result.url, checkActive, request);
     checkActive();
     publish();
     if (!request.episodes) loadEpisodeQueue(current);
@@ -540,7 +537,7 @@ export async function playGamePipEpisode(itemId: string) {
     publish();
     await prepareView(current, result.url, () => {
       if (pipState.overlay !== current) throw new Error('The over-game video has closed.');
-    }, () => ({ position: initialPosition, playing: true }));
+    }, { position: initialPosition, playing: true });
   } catch (error) {
     if (pipState.overlay !== current) return;
     if (replaced || current.playback?.status === 'ended') stopGamePip();
