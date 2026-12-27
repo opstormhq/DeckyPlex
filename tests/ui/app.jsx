@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { BrowserPage } from '../../src/components/BrowserPage';
-import { GamePipHost, startGamePip, stopGamePip } from '../../src/components/GamePip';
+import { GamePipHost, prepareGamePipFullscreen, startGamePip, stopGamePip, takeGamePipFullscreen } from '../../src/components/GamePip';
 import { MediaViewer } from '../../src/components/MediaViewer';
 import { QuickPlayer } from '../../src/components/QuickPlayer';
 import { SettingsPage } from '../../src/components/SettingsPage';
@@ -75,7 +75,7 @@ const tracks = [
   { ...media('track-1', 'Soft Signal', 'track', 0), artist: 'Afterlight', album: 'Signals', duration: 240 },
   { ...media('track-2', 'Evening Current', 'track', 1), artist: 'Afterlight', album: 'Signals', duration: 180 },
 ];
-const pipPlayback = { status: 'ready', position: 100, duration: 600 };
+const pipPlayback = { status: 'ready', position: 100, duration: 600, settled: true };
 let finishPipSetup;
 const pipSetup = new Promise(resolve => { finishPipSetup = resolve; });
 
@@ -109,7 +109,7 @@ window.fixture = {
         return args[3] === 0 ? { items: artists, has_more: true, next_offset: artists.length } : nextPage;
       case 'search_library': return { items: artists.filter(artist => artist.title.toLowerCase().includes(args[0].toLowerCase())) };
       case 'get_media_source': return { server_id: 'fixture', quality: 'auto', duration_ms: 30000,
-        streams: [{ kind: 'direct', url: '/test-playback.wav' }] };
+        streams: [{ kind: screen === 'pip-return' ? 'hls' : 'direct', url: 'https://deckyplex.test/test-playback.wav' }] };
       case 'get_video_skip_markers': return [];
       case 'start_game_pip':
         if (screen === 'pip-viewer') {
@@ -119,8 +119,15 @@ window.fixture = {
         }
         return { id: 'pip-fixture', url: '/pip-view' };
       case 'get_game_pip_status': return { ...pipPlayback };
+      case 'get_game_pip_resume_stream': return null;
       case 'control_game_pip':
+        if (screen === 'pip-return' && args[1] === 'playback') {
+          pipPlayback.settled = false;
+          pipPlayback.playRequested = args[3];
+          return true;
+        }
         pipPlayback.status = args[3] ? 'playing' : 'paused';
+        pipPlayback.playRequested = args[3];
         pipPlayback.position = args[2];
         pipPlayback.committed = args[1] === 'commit';
         return true;
@@ -141,7 +148,7 @@ const idle = screen === 'idle';
 const album = tracks[0];
 const owner = Symbol();
 const sampleFilm = { id: 'test-film', type: 'movie', title: 'Amber Sky', poster: artwork[2] };
-if (screen === 'pip' || screen === 'pip-viewer') {
+if (screen === 'pip' || screen === 'pip-viewer' || screen === 'pip-return') {
   const composition = params.get('composition');
   const store = {
     AddMinimumCompositionStateRequest: record('add composition'),
@@ -168,9 +175,11 @@ if (screen === 'pip' || screen === 'pip-viewer') {
     },
   };
   window.fixture.startPip = () => startGamePip({
-    item: sampleFilm, serverId: 'fixture', quality: 'auto', position: 100, playing: true, volume: 50, muted: false, episodes: [],
+    item: sampleFilm, serverId: 'fixture', quality: 'auto', position: screen === 'pip-return' ? 14 : 100,
+    playing: true, volume: 50, muted: false, episodes: [],
   }, new AbortController().signal);
   window.fixture.stopPip = stopGamePip;
+  window.fixture.setPipStatus = status => Object.assign(pipPlayback, status);
 }
 const video = {
   item: sampleFilm, episodes: [], duration: 600, position: 100, playing: true, ready: true,
@@ -210,7 +219,14 @@ function App() {
   </HostContext.Provider>;
 }
 
-createRoot(document.getElementById('app')).render(screen === 'pip' ? <GamePipHost /> : screen === 'pip-viewer' ? <>
+const root = createRoot(document.getElementById('app'));
+window.fixture.expandPip = async () => {
+  if (!await prepareGamePipFullscreen()) return;
+  root.render(<MediaViewer item={sampleFilm} initialVolume={50} initialPlayback={takeGamePipFullscreen('fixture')}
+    episodes={[]} episodeQueueReady saveVolume={record('save volume')} close={record('close viewer')}
+    onPlaying={() => actions.push(['fullscreen resumed', document.querySelector('video').currentTime])} />);
+};
+root.render(screen === 'pip' || screen === 'pip-return' ? <GamePipHost /> : screen === 'pip-viewer' ? <>
   <GamePipHost />
   <MediaViewer item={sampleFilm} initialPosition={10} initialVolume={50} overGamePip episodes={[]} episodeQueueReady
     saveVolume={record('save volume')} close={record('close viewer')} onPlaying={record('viewer playing')} />

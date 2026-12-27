@@ -18,6 +18,8 @@ type Playback = {
   duration: number;
   code?: string;
   committed?: boolean;
+  settled?: boolean;
+  playRequested?: boolean;
 };
 
 export interface VideoItem {
@@ -55,6 +57,7 @@ export interface VideoResume {
   mediaIndex?: number;
   episodes?: VideoItem[];
   activeHls?: ActiveVideoHls;
+  fromGamePip?: boolean;
 }
 
 interface Overlay {
@@ -557,21 +560,45 @@ export async function prepareGamePipFullscreen() {
   current.busy = true;
   window.clearTimeout(current.clock);
   publish();
-  const [latest, activeHls] = await Promise.all([
-    getStatus(current.id).catch(() => null),
-    call<[string], ActiveVideoHls | null>('get_game_pip_resume_stream', current.id).catch(() => null),
-  ]);
-  if (pipState.overlay !== current) return false;
-  const playback = latest?.status === 'playing' || latest?.status === 'paused' ? latest : current.playback;
-  const fullscreenRequest: VideoResume = {
-    item: current.item, serverId: current.serverId, position: playback.position, playing: playback.status === 'playing',
-    quality: current.quality, volume: current.volume, muted: current.muted, episodes: current.episodes, mediaIndex: current.mediaIndex,
-    activeHls: activeHls ?? undefined,
-  };
-  current.playback = playback;
-  stopGamePip();
-  pipState.fullscreenRequest = fullscreenRequest;
-  return true;
+  let resumePiP = false;
+  try {
+    let playback = await getStatus(current.id);
+    if (pipState.overlay !== current) return false;
+    const wasPlaying = playback.playRequested ?? (playback.status === 'playing');
+    if (wasPlaying || playback.status !== 'paused' || !playback.settled) {
+      resumePiP = wasPlaying;
+      if (!await control(current.id, 'playback', 0, false)) throw new Error('Could not pause PiP.');
+      const deadline = Date.now() + 3000;
+      do {
+        playback = await getStatus(current.id);
+        if (pipState.overlay !== current) return false;
+        if (playback.status === 'paused' && playback.settled) break;
+        if (playback.status !== 'playing' && playback.status !== 'paused') break;
+        await new Promise(resolve => window.setTimeout(resolve, 100));
+      } while (Date.now() < deadline);
+      if (playback.status !== 'paused' || !playback.settled) throw new Error('PiP did not confirm its pause position.');
+    }
+    const activeHls = await call<[string], ActiveVideoHls | null>('get_game_pip_resume_stream', current.id).catch(() => null);
+    if (pipState.overlay !== current) return false;
+    const fullscreenRequest: VideoResume = {
+      item: current.item, serverId: current.serverId, position: playback.position, playing: wasPlaying,
+      quality: current.quality, volume: current.volume, muted: current.muted, episodes: current.episodes, mediaIndex: current.mediaIndex,
+      activeHls: activeHls ?? undefined, fromGamePip: true,
+    };
+    current.playback = playback;
+    stopGamePip();
+    pipState.fullscreenRequest = fullscreenRequest;
+    return true;
+  } catch {
+    if (pipState.overlay === current) {
+      if (resumePiP) void control(current.id, 'playback', 0, true).catch(() => {});
+      current.busy = false;
+      publish();
+      poll(current);
+      void toaster.toast({ title: 'DeckyPlex', body: 'Could not resume this video in fullscreen. Try again.' });
+    }
+    return false;
+  }
 }
 
 export function takeGamePipFullscreen(serverId: string) {

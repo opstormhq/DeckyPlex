@@ -36,6 +36,7 @@ test.beforeAll(async () => {
       name: 'decky-test-host',
       setup(builder) {
         builder.onResolve({ filter: /^(@decky\/(api|ui)|\.\.\/context\/PlayerContext)$/ }, () => ({ path: host }));
+        builder.onResolve({ filter: /^hls\.js$/ }, () => ({ path: fileURLToPath(new URL('./hls-host.mjs', import.meta.url)) }));
       },
     }],
   });
@@ -123,6 +124,37 @@ for (const opens of [true, false]) {
     expect(errors).toEqual([]);
   });
 }
+
+test('returning from PiP waits for the paused timestamp and rejects a ten-second-early HLS start', async ({ page }) => {
+  const errors = await openFixture(page, 'pip-return', { composition: 'store' });
+  await page.evaluate(() => window.fixture.startPip());
+  await page.evaluate(() => { void window.fixture.expandPip(); });
+  await expect.poll(() => actions(page)).toContainEqual(['control_game_pip', 'pip-fixture', 'playback', 0, false]);
+  const statusReads = () => actions(page).then(entries => entries.filter(([method]) => method === 'get_game_pip_status').length);
+  const reads = await statusReads();
+  await page.evaluate(() => window.fixture.setPipStatus({ status: 'paused', position: 14 }));
+  await expect.poll(statusReads).toBeGreaterThan(reads);
+  expect(await actions(page)).not.toContainEqual(['destroy PiP view']);
+
+  await page.evaluate(() => window.fixture.setPipStatus({ settled: true, position: 15 }));
+  const video = page.locator('video');
+  await expect.poll(() => video.evaluate(element => element.readyState >= 3 && !element.seeking)).toBe(true);
+  expect(await video.evaluate(element => ({ position: element.currentTime, paused: element.paused })))
+    .toEqual({ position: 5, paused: true });
+  await expect(page.getByText('Loading video…')).toBeVisible();
+
+  await page.evaluate(() => window.fixture.makeResumeTargetSeekable());
+  const viewerPlay = page.getByRole('button', { name: 'Play', exact: true });
+  await expect.poll(() => video.evaluate(element => element.currentTime)).toBeGreaterThanOrEqual(14);
+  if (await video.evaluate(element => element.paused)) {
+    await video.dispatchEvent('pointermove');
+    await viewerPlay.click();
+  }
+  const resumedPosition = async () => (await actions(page)).find(([event]) => event === 'fullscreen resumed')?.[1];
+  await expect.poll(resumedPosition).toBeGreaterThanOrEqual(14);
+  expect(await resumedPosition()).toBeLessThanOrEqual(16);
+  expect(errors).toEqual([]);
+});
 
 test('the library keeps top-row focus in the grid and restores the selected album from Play Artist', async ({ page }, info) => {
   await page.clock.install();
