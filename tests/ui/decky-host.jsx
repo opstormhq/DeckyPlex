@@ -17,7 +17,7 @@ export const gamepadContextMenuClasses = {};
 export const quickAccessMenuClasses = {};
 export const ESteamUISound = {};
 export const findSP = () => undefined;
-export const findModuleExport = () => undefined;
+export const findModuleExport = filter => window.fixture.steamExports?.find(filter);
 export const getFocusNavController = () => undefined;
 export const getGamepadNavigationTrees = () => [];
 export function showModal(content) {

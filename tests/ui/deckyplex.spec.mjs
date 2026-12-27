@@ -45,6 +45,23 @@ const actions = page => page.evaluate(() => window.fixture.actions);
 const press = (page, button, repeat = false) =>
   page.evaluate(([key, repeating]) => window.fixture.press(key, repeating), [button, repeat]);
 
+for (const composition of ['export', 'store']) {
+  test(`PiP opens and releases composition using the ${composition}`, async ({ page }) => {
+    const errors = await openFixture(page, 'pip', { composition });
+    await page.evaluate(() => window.fixture.startPip());
+    expect(await actions(page)).toEqual(expect.arrayContaining([
+      ['add composition', 1, 'DeckyPlex PiP'],
+      ['control_game_pip', 'pip-fixture', 'commit', 100, true],
+    ]));
+    await page.evaluate(() => window.fixture.stopPip());
+    await expect.poll(() => actions(page)).toEqual(expect.arrayContaining([
+      ['destroy PiP view'],
+      ['remove composition', 1, 'DeckyPlex PiP'],
+    ]));
+    expect(errors).toEqual([]);
+  });
+}
+
 test('the library keeps top-row focus in the grid and restores the selected album from Play Artist', async ({ page }, info) => {
   await page.clock.install();
   const errors = await openFixture(page, 'browser');
