@@ -61,6 +61,7 @@ interface Settings {
   over_game_pip: boolean;
   video_autoplay: boolean;
   video_quality: string;
+  video_limit_to_display: boolean;
   video_show_extras: boolean;
   pip_position: PipPosition;
   pip_size: number;
@@ -108,6 +109,7 @@ const DEFAULT_SETTINGS: Settings = {
   over_game_pip: true,
   video_autoplay: true,
   video_quality: 'auto',
+  video_limit_to_display: true,
   video_show_extras: false,
   pip_position: defaultPipPosition,
   pip_size: defaultPipSize,
@@ -556,7 +558,8 @@ export function SettingsPage({ startLogin = false }: { startLogin?: boolean }) {
   const saveInterfaceSetting = async <K extends 'hide_quick_login' | 'quick_player_maintain_x' | 'quick_player_show_idle'
     | 'quick_player_native_style' | 'quick_player_compact_header' | 'quick_player_close_tray_on_back'
     | 'over_game_pip' | 'video_autoplay' | 'mute_ui_sounds'
-    | 'browser_never_wrap_categories' | 'interface_theme' | 'video_show_extras' | 'video_quality'>(key: K, value: Settings[K]) => {
+    | 'browser_never_wrap_categories' | 'interface_theme' | 'video_show_extras' | 'video_quality' | 'video_limit_to_display'
+  >(key: K, value: Settings[K]) => {
     setSavingInterface(true);
     setInterfaceStatus('');
     try {
@@ -833,6 +836,12 @@ export function SettingsPage({ startLogin = false }: { startLogin?: boolean }) {
           contextMenuPositionOptions={lightMenuOptions}
           rgOptions={videoQualityOptions} disabled={!settingsAvailable || savingInterface}
           onChange={({ data }) => saveInterfaceSetting('video_quality', data)} />
+      </SettingsRow>
+      <SettingsRow>
+        <ToggleField label="Limit video to display resolution"
+          description="Ask Plex for a smaller stream when the source exceeds the display. Applies when you open a video."
+          checked={settings.video_limit_to_display !== false} disabled={!settingsAvailable || savingInterface}
+          onChange={enabled => saveInterfaceSetting('video_limit_to_display', enabled)} />
       </SettingsRow>
       <SettingsRow>
         <ToggleField label="Show trailers and extras" description="List available extras in a video’s options menu."

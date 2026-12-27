@@ -67,8 +67,10 @@ class PackageTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         temp = self.enterContext(TemporaryDirectory())
         self.preferences = Path(temp) / "settings" / "settings.json"
+        self.drm_connectors = Path(temp) / "drm"
+        self.drm_connectors.mkdir()
         self.enterContext(patch.multiple(
-            self.backend, _settings_file=str(self.preferences), _plex_cache=(None, None), _pin_state={},
+            self.backend, DRM_CONNECTORS=self.drm_connectors, _settings_file=str(self.preferences), _plex_cache=(None, None), _pin_state={},
             _settings_installation="test-installation", _settings_stopping=False,
             _settings_update_request="", _settings_update_until=0, _companion_receiver=None,
         ))
@@ -438,9 +440,68 @@ class PackageTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([stream["kind"] for stream in limited["streams"]], ["hls", "http"])
         query = parse_qs(urlsplit(limited["streams"][0]["url"]).query)
         self.assertEqual((query["videoResolution"], query["maxVideoBitrate"]), (["1280x720"], ["4000"]))
+        self.assertIs((await self.plugin.get_settings())["video_limit_to_display"], True)
+        handheld = await self.plugin.get_media_source("31", "auto", 1, [1280, 800])
+        self.assertEqual(handheld["display_limit"], "1280x800")
+        self.assertEqual([stream["kind"] for stream in handheld["streams"]], ["hls", "http"])
+        for stream in handheld["streams"]:
+            query = parse_qs(urlsplit(stream["url"]).query)
+            self.assertEqual(query["videoResolution"], ["1280x800"])
+            self.assertEqual(query["mediaIndex"], ["1"])
+            self.assertEqual(query["directStream"], ["0"])
+            self.assertIn("name=video.height&value=800", query["X-Plex-Client-Profile-Extra"][0])
+
+        limited = await self.plugin.get_media_source("31", "480p", 1, [1280, 800])
+        query = parse_qs(urlsplit(limited["streams"][0]["url"]).query)
+        self.assertEqual((query["videoResolution"], query["maxVideoBitrate"]), (["854x480"], ["1500"]))
+        adaptive = await self.plugin.get_media_source("31", "adaptive", 1, [1280, 800])
+        query = parse_qs(urlsplit(adaptive["streams"][0]["url"]).query)
+        self.assertEqual((query["videoResolution"], query["autoAdjustQuality"]), (["1280x800"], ["1"]))
+        docked = await self.plugin.get_media_source("31", "auto", 1, [3840, 2160])
+        self.assertIsNone(docked["display_limit"])
+        self.assertEqual(docked["streams"][0]["kind"], "direct")
+        await self.plugin.set_settings({"video_limit_to_display": False})
+        original = await self.plugin.get_media_source("31", "auto", 1, [1280, 800])
+        self.assertIsNone(original["display_limit"])
+        self.assertEqual(original["streams"][0]["kind"], "direct")
         captioned = await self.plugin.get_media_source("31", "auto", 0)
         query = parse_qs(urlsplit(captioned["streams"][0]["url"]).query)
         self.assertEqual((query["subtitles"], query["directStream"]), (["burn"], ["0"]))
+
+    async def test_display_limit_uses_the_enabled_display_even_if_steam_renders_smaller(self):
+        xml = VIDEO_XML.replace(
+            'videoCodec="hevc" audioCodec="aac"',
+            'videoCodec="hevc" width="3840" height="2160" audioCodec="aac"',
+        )
+        xml = xml.replace('<Stream id="33" streamType="3" codec="srt" selected="1" key="/library/streams/33"/>', '')
+        self.plex_transport(lambda _req, url: (200, xml) if url.path == "/library/metadata/31" else None)
+        await self.plugin.connect_local_server("test.invalid")
+
+        def connector(name, enabled, modes):
+            path = self.drm_connectors / name
+            path.mkdir()
+            (path / "status").write_text("connected\n")
+            (path / "enabled").write_text(enabled + "\n")
+            (path / "modes").write_text(modes)
+            return path
+
+        panel = connector("card0-eDP-1", "disabled", "800x1280\n")
+        tv = connector("card0-HDMI-A-1", "enabled", "3840x2160\n4096x2160\n2560x1440\n")
+        steam_size = [2560, 1440]
+
+        source = await self.plugin.get_media_source("31", "auto", 0, steam_size)
+        self.assertIsNone(source["display_limit"])
+        self.assertEqual(source["streams"][0]["kind"], "direct")
+        self.assertEqual(self.backend._video_display_size(steam_size), (3840, 2160))
+
+        (panel / "enabled").write_text("enabled\n")
+        source = await self.plugin.get_media_source("31", "auto", 0, steam_size)
+        self.assertEqual(source["display_limit"], "2560x1440", "use Steam's size if several displays are active")
+        (tv / "status").write_text("disconnected\n")
+        source = await self.plugin.get_media_source("31", "auto", 0, [1280, 800])
+        self.assertEqual(source["display_limit"], "1280x800", "account for the handheld panel's rotated mode")
+        query = parse_qs(urlsplit(source["streams"][0]["url"]).query)
+        self.assertEqual(query["videoResolution"], ["1280x800"])
 
     def test_audio_options_preserve_video_copy_and_the_requested_audio_track(self):
         xml = container(
@@ -491,14 +552,14 @@ class PackageTests(unittest.IsolatedAsyncioTestCase):
         await self.plugin.connect_local_server("test.invalid")
         settings = await self.plugin.set_settings({"over_game_pip": True})
         server_id = settings["selected_server_id"]
-        source = await self.plugin.get_media_source("31")
+        source = await self.plugin.get_media_source("31", "auto", 0, [1280, 800])
         url = source["streams"][0]["fallback_url"]
         selection = {"key": source["handoff_key"], "url": url}
         rejected = await self.plugin.start_game_pip("31", server_id, "auto", 80, 50, False,
                                                     reuse={**selection, "url": url + "&unrelated=1"})
         self.assertIn("error", rejected)
         opened = await self.plugin.start_game_pip("31", server_id, "auto", 80, 50, False,
-                                                  preferred_source="hls-proxy", reuse=selection)
+                                                  preferred_source="hls-proxy", reuse=selection, display_size=[1280, 800])
         self.addAsyncCleanup(self.plugin.stop_game_pip, opened["id"])
         video = self.plugin._game_video
         streams = video.config["streams"]
@@ -509,7 +570,8 @@ class PackageTests(unittest.IsolatedAsyncioTestCase):
         pip_query = parse_qs(urlsplit(pip_url).query)
         sid = pip_query["session"][0]
         self.assertNotEqual(sid, original_query["session"][0])
-        for name in ("path", "mediaIndex", "partIndex", "subtitles", "offset", "protocol"):
+        self.assertEqual(pip_query["videoResolution"], ["1280x800"])
+        for name in ("path", "mediaIndex", "partIndex", "subtitles", "offset", "protocol", "videoResolution"):
             self.assertEqual(pip_query[name], original_query[name])
         opener = build_opener(ProxyHandler({}))
         for _ in range(2):
