@@ -183,6 +183,8 @@ test('fullscreen to PiP and back releases the old renderer and opens a fresh str
   await expect.poll(() => actions(page)).toContainEqual(['close viewer']);
   const start = (await actions(page)).find(([method]) => method === 'start_game_pip');
   expect(start[9]).toEqual({ key: 'fullscreen-stream', url: original });
+  expect(start[11]).toEqual([1280, 800]);
+  expect(await actions(page)).toContainEqual(['get_media_source', 'test-film', '', 0, [1280, 800]]);
   expect(await actions(page)).toContainEqual(['load PiP view', '/pip-view', null]);
 
   await page.evaluate(async () => {
@@ -384,6 +386,17 @@ test('the scrubber moves a visible draft and sends one seek after confirmation',
   await scrubber.press('Enter');
   expect((await actions(page)).filter(([name]) => name === 'seek')).toEqual([['seek', 105]]);
   await expect(scrubber).toHaveAccessibleName('Playback position 1:45 of 10:00');
+  expect(errors).toEqual([]);
+});
+
+test('display resolution limiting defaults on and can be disabled', async ({ page }) => {
+  const errors = await openFixture(page, 'settings');
+  await page.getByRole('tab', { name: 'Interface' }).click();
+  const limit = page.getByRole('switch', { name: 'Limit video to display resolution' });
+  await expect(limit).toBeChecked();
+  await limit.click();
+  await expect(limit).not.toBeChecked();
+  expect(await actions(page)).toContainEqual(['set_settings', { video_limit_to_display: false }]);
   expect(errors).toEqual([]);
 });
 

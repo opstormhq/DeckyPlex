@@ -16,6 +16,7 @@ import urllib.parse
 import uuid
 from copy import copy
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 _plugin_dir = os.path.dirname(os.path.abspath(__file__))
@@ -67,6 +68,7 @@ DEFAULT_SETTINGS = {
     "interface_theme": "dark",
     "library_selections": {},
     "video_quality": "auto",
+    "video_limit_to_display": True,
     "video_show_extras": False,
     "video_caption_size": 100,
     "video_caption_auto_sync": False,
@@ -120,6 +122,47 @@ VIDEO_DIRECT_AUDIO = {
     "mkv": {"aac", "mp3", "opus", "vorbis", "flac"},
 }
 MUSIC_BROWSER_TABS = {"artists", "albums", "tracks", "recent", "recentlyAdded", "playlists"}
+
+
+DRM_CONNECTORS = Path("/sys/class/drm")
+
+
+def _video_display_size(browser_size):
+    if (not isinstance(browser_size, (list, tuple)) or len(browser_size) != 2
+            or not all(type(pixels) is int and 2 <= pixels <= 16384 for pixels in browser_size)):
+        browser_size = None
+
+    try:
+        connectors = list(DRM_CONNECTORS.glob("card*-*"))
+    except OSError:
+        return browser_size
+
+    preferred_sizes = set()
+    for connector in connectors:
+        if connector.name.partition("-")[2].startswith(("Virtual-", "Writeback-")):
+            continue
+        try:
+            if (connector / "status").read_text().strip() != "connected":
+                continue
+            if (connector / "enabled").read_text().strip() != "enabled":
+                continue
+            # DRM lists preferred modes first, ahead of other resolutions.
+            with (connector / "modes").open() as modes:
+                match = re.fullmatch(r"(\d{1,5})x(\d{1,5})i?", modes.readline().strip())
+        except (OSError, UnicodeError):
+            continue
+        if match:
+            size = tuple(map(int, match.groups()))
+            if all(2 <= pixels <= 16384 for pixels in size):
+                preferred_sizes.add(size)
+
+    if len(preferred_sizes) != 1:
+        return browser_size
+    width, height = preferred_sizes.pop()
+    if browser_size and (browser_size[0] - browser_size[1]) * (width - height) < 0:
+        # Handheld panels can expose their unrotated portrait mode in DRM.
+        return height, width
+    return width, height
 
 
 def _browser_layouts(value: Any) -> Dict[str, Any]:
@@ -1758,7 +1801,7 @@ class PlexHTTP:
         return bool(track and track.key and track.codec in ("srt", "ass", "ssa", "vtt", "webvtt", "smi", "txt"))
 
     def get_media_source(self, rating_key: str, quality: str = "auto", media_index: int = 0,
-                         preferences=None) -> Dict[str, Any]:
+                         preferences=None, display_size=None) -> Dict[str, Any]:
         item = self.sdk.fetchItem(int(rating_key), params={"includeChapters": 1})
         if item.type not in (*VIDEO_TYPES, "photo"):
             raise ValueError("This Plex item cannot be played directly")
@@ -1778,6 +1821,20 @@ class PlexHTTP:
         height = getattr(primary_media, "height", None)
         if quality == "auto" and width and height:
             resolution = f"{width}x{height}"
+        display_limit = None
+        if (preferences or DEFAULT_SETTINGS).get("video_limit_to_display") is not False:
+            display_size = _video_display_size(display_size)
+        else:
+            display_size = None
+        if display_size:
+            display_width, display_height = (pixels // 2 * 2 for pixels in display_size)
+            if not (width and height and width <= display_width and height <= display_height):
+                display_limit = f"{display_width}x{display_height}"
+                if resolution:
+                    maximum_width, maximum_height = map(int, resolution.split("x"))
+                    resolution = f"{min(maximum_width, display_width)}x{min(maximum_height, display_height)}"
+                else:
+                    resolution = display_limit
         audio_tracks = part.audioStreams() if part else []
         default_audio = next((track for track in audio_tracks if getattr(track, "default", False)),
                              audio_tracks[0] if audio_tracks else None)
@@ -1814,7 +1871,7 @@ class PlexHTTP:
                 options["autoAdjustQuality"] = 1
             profile = ("add-transcode-target(type=videoProfile&context=streaming&"
                        f"protocol={protocol}&container={container}&videoCodec={target_codec}&audioCodec=aac&replace=true)")
-            if resolution and quality == "auto":
+            if resolution and (quality == "auto" or display_limit):
                 for axis, pixels in zip(("width", "height"), resolution.split("x")):
                     profile += (f"+add-limitation(scope=videoTranscodeTarget&scopeName={target_codec}&scopeType=videoCodec&"
                                 f"context=streaming&protocol={protocol}&type=upperBound&name=video.{axis}&value={pixels}&replace=true)")
@@ -1841,7 +1898,7 @@ class PlexHTTP:
         mp4_url = urllib.parse.urlunsplit(url._replace(path=url.path.removesuffix(".m3u8") + ".mp4"))
         streams = [{"kind": "hls", "url": hls_url, "fallback_url": transcode("hls", "mpegts", str(uuid.uuid4()))},
                    {"kind": "http", "url": mp4_url}]
-        if quality == "auto" and len(parts) == 1 and not subtitle:
+        if quality == "auto" and not display_limit and len(parts) == 1 and not subtitle:
             if video_codec in ("h264", "hevc"):
                 # These are video codecs supported by the bundled HLS transport.
                 # HEVC is only attempted when the renderer can decode it.
@@ -1878,7 +1935,7 @@ class PlexHTTP:
                 "caption_offset_ms": int(subtitle._data.get("offset") or 0) if can_offset else None,
                 "boost_dialog_supported": can_boost, "normalize_loudness_supported": can_normalize,
                 "video_codec": video_codec, "audio_codec": codec, "channels": channels, "container": container,
-                "width": width, "height": height, "bitrate": getattr(primary_media, "bitrate", None), "chapters": chapters,
+                "width": width, "height": height, "display_limit": display_limit, "bitrate": getattr(primary_media, "bitrate", None), "chapters": chapters,
                 "preview_url": self.sdk.url(preview_path, includeToken=True) if preview_path else ""}
 
     def prepare_video_transcode(self, upstream):
@@ -2589,7 +2646,7 @@ class Plugin:
                         "allow_signed_out_companion", "companion_device_name", "hide_quick_login",
                         "quick_player_maintain_x", "quick_player_show_idle", "quick_player_native_style",
                         "quick_player_compact_header", "quick_player_close_tray_on_back", "video_quality", "video_autoplay",
-                        "video_show_extras", "interface_theme", "mute_ui_sounds", *VIDEO_PLAYBACK_PREFERENCES,
+                        "video_show_extras", "video_limit_to_display", "interface_theme", "mute_ui_sounds", *VIDEO_PLAYBACK_PREFERENCES,
                         "over_game_pip", "pip_position", "pip_size"):
                 if key in settings:
                     merged[key] = settings[key]
@@ -2608,6 +2665,7 @@ class Plugin:
             merged["quick_player_close_tray_on_back"] = merged["quick_player_close_tray_on_back"] is not False
             merged["over_game_pip"] = merged["over_game_pip"] is True
             merged["video_autoplay"] = merged["video_autoplay"] is not False
+            merged["video_limit_to_display"] = merged["video_limit_to_display"] is not False
             merged["video_show_extras"] = merged["video_show_extras"] is True
             merged["mute_ui_sounds"] = merged["mute_ui_sounds"] is True
             merged["interface_theme"] = "light" if merged["interface_theme"] == "light" else "dark"
@@ -3733,11 +3791,11 @@ class Plugin:
         return (settings["selected_server_id"], settings["plex_token"], server_url, rating_key, quality, media_index,
                 tuple(settings[key] for key in VIDEO_PLAYBACK_PREFERENCES))
 
-    async def _read_video_source(self, plex, settings, rating_key, quality, media_index):
+    async def _read_video_source(self, plex, settings, rating_key, quality, media_index, display_size):
         from requests.exceptions import ConnectionError, SSLError, Timeout
 
         try:
-            return await asyncio.to_thread(plex.get_media_source, rating_key, quality, media_index, settings)
+            return await asyncio.to_thread(plex.get_media_source, rating_key, quality, media_index, settings, display_size)
         except SSLError:
             raise
         except (ConnectionError, Timeout) as error:
@@ -3745,9 +3803,10 @@ class Plugin:
             connected = await asyncio.to_thread(self._plex_for_settings, settings, retry_connection=plex)
             if not connected:
                 raise
-            return await asyncio.to_thread(connected.get_media_source, rating_key, quality, media_index, settings)
+            return await asyncio.to_thread(connected.get_media_source, rating_key, quality, media_index, settings, display_size)
 
-    async def get_media_source(self, rating_key: str, requested_quality: str = "", media_index: int = 0) -> Dict[str, Any]:
+    async def get_media_source(self, rating_key: str, requested_quality: str = "", media_index: int = 0,
+                               display_size=None) -> Dict[str, Any]:
         from requests.exceptions import ConnectionError, Timeout
 
         settings = _load_settings()
@@ -3760,7 +3819,7 @@ class Plugin:
                 quality = "auto"
             if type(media_index) is not int or media_index < 0:
                 raise ValueError("Invalid video version.")
-            result = await self._read_video_source(plex, settings, rating_key, quality, media_index)
+            result = await self._read_video_source(plex, settings, rating_key, quality, media_index, display_size)
             if any(stream["kind"] != "image" for stream in result.get("streams", [])):
                 identity = self._video_source_identity(settings, self._get_plex_server_url(settings),
                                                        rating_key, quality, media_index)
@@ -3873,7 +3932,7 @@ class Plugin:
 
     async def start_game_pip(self, rating_key: str, server_id: str, quality: str, position: float,
                              volume: float, muted: bool, replacing_id: str = "", preferred_source: str = "",
-                             reuse=None, media_index: int = 0) -> Dict[str, Any]:
+                             reuse=None, media_index: int = 0, display_size=None) -> Dict[str, Any]:
         settings = _load_settings()
         if settings.get("over_game_pip") is not True:
             return {"error": "Over-game picture-in-picture is turned off."}
@@ -3901,7 +3960,7 @@ class Plugin:
                                                    rating_key, quality, media_index)
             if reuse is not None and not self._valid_video_handoff(reuse, identity):
                 return {"error": "The Plex playback settings changed. Reopen the video and try Pop out again."}
-            source = await asyncio.wait_for(self._read_video_source(plex, settings, rating_key, quality, media_index), 18)
+            source = await asyncio.wait_for(self._read_video_source(plex, settings, rating_key, quality, media_index, display_size), 18)
             if revision != self._game_video_revision or self._game_video is not previous:
                 return {"error": "The over-game video request was canceled."}
             if not source.get("streams") or source["streams"][0]["kind"] == "image":

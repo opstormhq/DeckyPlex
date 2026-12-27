@@ -3,6 +3,7 @@ import { Component, useEffect, useSyncExternalStore, type ReactNode } from 'reac
 import { call, toaster } from '@decky/api';
 import { Router, findModuleExport, getGamepadNavigationTrees, quickAccessMenuClasses } from '@decky/ui';
 import { insertNextEpisode, queueFromEpisode, resumePosition } from './VideoQueue';
+import { videoDisplaySize } from './VideoQuality';
 import { defaultPipPosition, defaultPipSize, getPipBounds, type PipPosition } from './PipPosition';
 
 type SteamWindow = NonNullable<typeof Router.WindowStore.GamepadUIMainWindowInstance>;
@@ -417,7 +418,7 @@ export async function startGamePip(request: PipRequest, signal: AbortSignal, rel
     checkActive();
     const result = await call<unknown[], { id?: string; url?: string; error?: string; pip_position?: PipPosition; pip_size?: number; video_autoplay?: boolean }>(
       'start_game_pip', request.item.id, request.serverId, request.quality, request.position, request.volume, request.muted,
-      '', request.preferredSource || '', request.selection ?? null, request.mediaIndex ?? 0,
+      '', request.preferredSource || '', request.selection ?? null, request.mediaIndex ?? 0, videoDisplaySize(),
     );
     id = result?.id;
     checkActive();
@@ -519,7 +520,7 @@ export async function playGamePipEpisode(itemId: string) {
   try {
     const result = await call<unknown[], { id?: string; url?: string; error?: string }>(
       'start_game_pip', item.id, current.serverId, current.quality, initialPosition, current.volume, current.muted,
-      current.id,
+      current.id, '', null, 0, videoDisplaySize(),
     );
     if (pipState.overlay !== current) {
       if (result.id) void call('stop_game_pip', result.id).catch(() => {});

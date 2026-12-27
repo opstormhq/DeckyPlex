@@ -17,7 +17,7 @@ import { episodeLabel, resumePosition } from './VideoQueue';
 import { VideoPlayerOptions, type VideoChapter, type VideoMarker, type VideoOption, type VideoOptionPage,
   type VideoPlaybackOption, type VideoPlaybackPreferences } from './VideoPlayerOptions';
 import { InterfaceThemeStyles } from './InterfaceTheme';
-import { videoQualityOptions } from './VideoQuality';
+import { videoDisplaySize, videoQualityOptions } from './VideoQuality';
 import { PlaybackSlider } from './PlaybackSlider';
 import { ControllerHint } from './ControllerHint';
 
@@ -64,13 +64,15 @@ interface MediaSource {
   bitrate?: number;
   width?: number;
   height?: number;
+  display_limit?: string | null;
   chapters?: VideoChapter[];
   preview_url?: string;
   error?: string;
 }
 
 async function fetchVideoSource(itemId: string, quality: string, mediaIndex: number): Promise<MediaSource> {
-  const result = await call<[string, string, number], Partial<MediaSource>>('get_media_source', itemId, quality, mediaIndex);
+  const size = videoDisplaySize();
+  const result = await call<[string, string, number, typeof size], Partial<MediaSource>>('get_media_source', itemId, quality, mediaIndex, size);
   if (!result?.streams?.length) throw new Error(result?.error || 'Plex could not prepare this item for playback.');
   return { ...result, streams: result.streams };
 }
@@ -1322,6 +1324,7 @@ export function MediaViewer({
     media && [media.width && media.height && `${media.width} × ${media.height} source`,
       media.container?.toUpperCase(), media.video_codec?.toUpperCase(), media.audio_codec?.toUpperCase(),
       media.channels && `${media.channels} source audio channels`].filter(Boolean).join(' · '),
+    media?.display_limit ? `${media.display_limit.replace('x', ' × ')} display limit` : '',
     media?.bitrate ? `${(media.bitrate / 1000).toFixed(1)} Mbps source bitrate` : '',
     media?.subtitle_track ? 'Captions rendered by Plex' : '',
   ].filter((line): line is string => !!line);
