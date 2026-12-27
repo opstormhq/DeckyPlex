@@ -121,10 +121,12 @@ export function VideoPlayerOptions({ page, onPage, choices, chapters, seek, info
           })}
           {page === 'audio' && prefs && <>
             {tuning.boostDialog && <ChoiceDialogRow title="Boost dialogue" detail="Requires Plex Pass"
-              icon={prefs.video_boost_dialog ? <FaCheck /> : <FaVolumeUp />} disabled={busy} selected={prefs.video_boost_dialog}
+              icon={<FaVolumeUp />} badge={prefs.video_boost_dialog ? 'On' : 'Off'}
+              disabled={busy} selected={prefs.video_boost_dialog}
               onChoose={() => tuning.change('video_boost_dialog', !prefs.video_boost_dialog)} />}
             {tuning.normalizeLoudness && <ChoiceDialogRow title="Normalize loudness" detail="Requires Plex Pass"
-              icon={prefs.video_normalize_loudness ? <FaCheck /> : <FaVolumeUp />} disabled={busy} selected={prefs.video_normalize_loudness}
+              icon={<FaVolumeUp />} badge={prefs.video_normalize_loudness ? 'On' : 'Off'}
+              disabled={busy} selected={prefs.video_normalize_loudness}
               onChoose={() => tuning.change('video_normalize_loudness', !prefs.video_normalize_loudness)} />}
           </>}
           {page === 'subtitles' && prefs && <>
