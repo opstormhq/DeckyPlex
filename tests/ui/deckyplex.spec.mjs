@@ -8,6 +8,25 @@ const host = fileURLToPath(new URL('./decky-host.jsx', import.meta.url));
 const captureScreenshots = process.env.DECKYPLEX_CAPTURE_SCREENSHOTS === '1';
 let javascript;
 
+function silentWav() {
+  const sampleRate = 8000;
+  const samples = sampleRate * 30;
+  const wave = Buffer.alloc(44 + samples * 2);
+  wave.write('RIFF', 0);
+  wave.writeUInt32LE(wave.length - 8, 4);
+  wave.write('WAVEfmt ', 8);
+  wave.writeUInt32LE(16, 16);
+  wave.writeUInt16LE(1, 20); // PCM
+  wave.writeUInt16LE(1, 22);
+  wave.writeUInt32LE(sampleRate, 24);
+  wave.writeUInt32LE(sampleRate * 2, 28);
+  wave.writeUInt16LE(2, 32);
+  wave.writeUInt16LE(16, 34);
+  wave.write('data', 36);
+  wave.writeUInt32LE(samples * 2, 40);
+  return wave;
+}
+
 test.beforeAll(async () => {
   const bundle = await build({
     entryPoints: [fileURLToPath(new URL('./app.jsx', import.meta.url))],
@@ -30,6 +49,17 @@ async function openFixture(page, screen, options = {}) {
     const path = new URL(route.request().url()).pathname;
     if (path === '/app.js') {
       await route.fulfill({ contentType: 'application/javascript', body: javascript });
+    } else if (path === '/test-playback.wav') {
+      const wave = silentWav();
+      const range = /^bytes=(\d+)-(\d*)$/.exec(route.request().headers().range || '');
+      if (range) {
+        const start = Number(range[1]);
+        const end = range[2] ? Math.min(Number(range[2]), wave.length - 1) : wave.length - 1;
+        await route.fulfill({ status: 206, contentType: 'audio/wav', body: wave.subarray(start, end + 1),
+          headers: { 'Content-Range': `bytes ${start}-${end}/${wave.length}`, 'Accept-Ranges': 'bytes' } });
+      } else {
+        await route.fulfill({ contentType: 'audio/wav', body: wave });
+      }
     } else if (path === '/') {
       await route.fulfill({ contentType: 'text/html', body: await readFile(fixtureHtml) });
     } else {
@@ -51,6 +81,7 @@ for (const composition of ['export', 'store']) {
     await page.evaluate(() => window.fixture.startPip());
     expect(await actions(page)).toEqual(expect.arrayContaining([
       ['add composition', 1, 'DeckyPlex PiP'],
+      ['control_game_pip', 'pip-fixture', 'activate', 100, false],
       ['control_game_pip', 'pip-fixture', 'commit', 100, true],
     ]));
     await page.evaluate(() => window.fixture.stopPip());
@@ -58,6 +89,37 @@ for (const composition of ['export', 'store']) {
       ['destroy PiP view'],
       ['remove composition', 1, 'DeckyPlex PiP'],
     ]));
+    expect(errors).toEqual([]);
+  });
+}
+
+for (const opens of [true, false]) {
+  test(`fullscreen holds its timestamp while PiP opens and ${opens ? 'transfers' : 'restores'} playback`, async ({ page }) => {
+    const errors = await openFixture(page, 'pip-viewer', { composition: 'store' });
+    const video = page.locator('video');
+    const popOut = page.getByRole('button', { name: 'Pop out', exact: true });
+    await expect(popOut).toBeEnabled();
+    if (await video.evaluate(element => element.paused)) {
+      await page.getByRole('button', { name: 'Play', exact: true }).click();
+    }
+    await expect.poll(() => video.evaluate(element => element.paused)).toBe(false);
+    await popOut.click();
+    const setup = (await actions(page)).find(([event]) => event === 'fullscreen at PiP request');
+    expect(setup[1]).toBeGreaterThanOrEqual(10);
+    expect(setup[2]).toBe(true);
+    await page.evaluate(() => new Promise(resolve => setTimeout(resolve, 600)));
+    expect(await video.evaluate(element => element.currentTime)).toBe(setup[1]);
+    await page.evaluate(open => window.fixture.finishPipSetup(open), opens);
+    if (opens) {
+      await expect.poll(() => actions(page)).toEqual(expect.arrayContaining([
+        ['control_game_pip', 'pip-fixture', 'activate', setup[1], false],
+        ['control_game_pip', 'pip-fixture', 'commit', setup[1], true],
+        ['close viewer'],
+      ]));
+    } else {
+      await expect(page.getByText('PiP setup failed')).toBeVisible();
+      await expect.poll(() => video.evaluate(element => element.currentTime)).toBeGreaterThan(setup[1]);
+    }
     expect(errors).toEqual([]);
   });
 }

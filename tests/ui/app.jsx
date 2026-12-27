@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { BrowserPage } from '../../src/components/BrowserPage';
 import { GamePipHost, startGamePip, stopGamePip } from '../../src/components/GamePip';
+import { MediaViewer } from '../../src/components/MediaViewer';
 import { QuickPlayer } from '../../src/components/QuickPlayer';
 import { SettingsPage } from '../../src/components/SettingsPage';
 import { VideoScrubber } from '../../src/components/VideoScrubber';
@@ -75,9 +76,12 @@ const tracks = [
   { ...media('track-2', 'Evening Current', 'track', 1), artist: 'Afterlight', album: 'Signals', duration: 180 },
 ];
 const pipPlayback = { status: 'ready', position: 100, duration: 600 };
+let finishPipSetup;
+const pipSetup = new Promise(resolve => { finishPipSetup = resolve; });
 
 window.fixture = {
   actions,
+  finishPipSetup,
   finishPage: () => resolveNextPage({ items: nextArtists, has_more: false }),
   async rpc(method, ...args) {
     actions.push([method, ...args]);
@@ -104,10 +108,20 @@ window.fixture = {
         if (!paginate) return { items: artists };
         return args[3] === 0 ? { items: artists, has_more: true, next_offset: artists.length } : nextPage;
       case 'search_library': return { items: artists.filter(artist => artist.title.toLowerCase().includes(args[0].toLowerCase())) };
-      case 'start_game_pip': return { id: 'pip-fixture', url: '/pip-view' };
+      case 'get_media_source': return { server_id: 'fixture', quality: 'auto', duration_ms: 30000,
+        streams: [{ kind: 'direct', url: '/test-playback.wav' }] };
+      case 'get_video_skip_markers': return [];
+      case 'start_game_pip':
+        if (screen === 'pip-viewer') {
+          const video = document.querySelector('video');
+          actions.push(['fullscreen at PiP request', video.currentTime, video.paused]);
+          if (!await pipSetup) return { error: 'PiP setup failed' };
+        }
+        return { id: 'pip-fixture', url: '/pip-view' };
       case 'get_game_pip_status': return { ...pipPlayback };
       case 'control_game_pip':
-        pipPlayback.status = 'playing';
+        pipPlayback.status = args[3] ? 'playing' : 'paused';
+        pipPlayback.position = args[2];
         pipPlayback.committed = args[1] === 'commit';
         return true;
       case 'log_video_event':
@@ -127,7 +141,7 @@ const idle = screen === 'idle';
 const album = tracks[0];
 const owner = Symbol();
 const sampleFilm = { id: 'test-film', type: 'movie', title: 'Amber Sky', poster: artwork[2] };
-if (screen === 'pip') {
+if (screen === 'pip' || screen === 'pip-viewer') {
   const composition = params.get('composition');
   const store = {
     AddMinimumCompositionStateRequest: record('add composition'),
@@ -154,8 +168,8 @@ if (screen === 'pip') {
     },
   };
   window.fixture.startPip = () => startGamePip({
-    item: sampleFilm, serverId: 'fixture', quality: 'auto', position: 100, volume: 50, muted: false, episodes: [],
-  }, new AbortController().signal, () => ({ position: 100, playing: true }));
+    item: sampleFilm, serverId: 'fixture', quality: 'auto', position: 100, playing: true, volume: 50, muted: false, episodes: [],
+  }, new AbortController().signal);
   window.fixture.stopPip = stopGamePip;
 }
 const video = {
@@ -196,4 +210,8 @@ function App() {
   </HostContext.Provider>;
 }
 
-createRoot(document.getElementById('app')).render(screen === 'pip' ? <GamePipHost /> : <App />);
+createRoot(document.getElementById('app')).render(screen === 'pip' ? <GamePipHost /> : screen === 'pip-viewer' ? <>
+  <GamePipHost />
+  <MediaViewer item={sampleFilm} initialPosition={10} initialVolume={50} overGamePip episodes={[]} episodeQueueReady
+    saveVolume={record('save volume')} close={record('close viewer')} onPlaying={record('viewer playing')} />
+</> : <App />);
