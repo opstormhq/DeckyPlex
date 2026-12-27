@@ -1,11 +1,12 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { BrowserPage } from '../../src/components/BrowserPage';
+import { GamePipHost, startGamePip, stopGamePip } from '../../src/components/GamePip';
 import { QuickPlayer } from '../../src/components/QuickPlayer';
 import { SettingsPage } from '../../src/components/SettingsPage';
 import { VideoScrubber } from '../../src/components/VideoScrubber';
 import { resumePausedVideoEvent, setViewerPlayback } from '../../src/components/VideoPlayback';
-import { GamepadButton, HostContext } from './decky-host';
+import { GamepadButton, HostContext, Router } from './decky-host';
 
 const params = new URLSearchParams(location.search);
 const screen = params.get('screen');
@@ -73,6 +74,7 @@ const tracks = [
   { ...media('track-1', 'Soft Signal', 'track', 0), artist: 'Afterlight', album: 'Signals', duration: 240 },
   { ...media('track-2', 'Evening Current', 'track', 1), artist: 'Afterlight', album: 'Signals', duration: 180 },
 ];
+const pipPlayback = { status: 'ready', position: 100, duration: 600 };
 
 window.fixture = {
   actions,
@@ -102,6 +104,15 @@ window.fixture = {
         if (!paginate) return { items: artists };
         return args[3] === 0 ? { items: artists, has_more: true, next_offset: artists.length } : nextPage;
       case 'search_library': return { items: artists.filter(artist => artist.title.toLowerCase().includes(args[0].toLowerCase())) };
+      case 'start_game_pip': return { id: 'pip-fixture', url: '/pip-view' };
+      case 'get_game_pip_status': return { ...pipPlayback };
+      case 'control_game_pip':
+        pipPlayback.status = 'playing';
+        pipPlayback.committed = args[1] === 'commit';
+        return true;
+      case 'log_video_event':
+      case 'stop_game_pip': return true;
+      case 'report_video_progress': return null;
       default: throw new Error(`Unexpected fixture RPC: ${method}`);
     }
   },
@@ -116,6 +127,37 @@ const idle = screen === 'idle';
 const album = tracks[0];
 const owner = Symbol();
 const sampleFilm = { id: 'test-film', type: 'movie', title: 'Amber Sky', poster: artwork[2] };
+if (screen === 'pip') {
+  const composition = params.get('composition');
+  const store = {
+    AddMinimumCompositionStateRequest: record('add composition'),
+    RemoveMinimumCompositionStateRequest: record('remove composition'),
+  };
+  function useSteamComposition(level) {
+    useEffect(() => {
+      store.AddMinimumCompositionStateRequest(level, 'DeckyPlex PiP');
+      return () => store.RemoveMinimumCompositionStateRequest(level, 'DeckyPlex PiP');
+    }, [level]);
+  }
+  useSteamComposition.toString = () =>
+    'AddMinimumCompositionStateRequest ChangeMinimumCompositionStateRequest RemoveMinimumCompositionStateRequest';
+  if (composition === 'export') window.fixture.steamExports = [useSteamComposition];
+  Router.WindowStore = {
+    GamepadUIMainWindowInstance: {
+      m_params: { bViaGamescope: true },
+      CompositionStateStore: composition === 'store' ? store : undefined,
+      CreateBrowserView: () => ({
+        GetBrowser: () => ({ SetBounds: () => {}, SetVisible: () => {} }),
+        LoadURL: record('load PiP view'),
+        Destroy: record('destroy PiP view'),
+      }),
+    },
+  };
+  window.fixture.startPip = () => startGamePip({
+    item: sampleFilm, serverId: 'fixture', quality: 'auto', position: 100, volume: 50, muted: false, episodes: [],
+  }, new AbortController().signal, () => ({ position: 100, playing: true }));
+  window.fixture.stopPip = stopGamePip;
+}
 const video = {
   item: sampleFilm, episodes: [], duration: 600, position: 100, playing: true, ready: true,
   seek: record('seek video'), stop: record('stop video'), toggle: record('toggle video'),
@@ -154,4 +196,4 @@ function App() {
   </HostContext.Provider>;
 }
 
-createRoot(document.getElementById('app')).render(<App />);
+createRoot(document.getElementById('app')).render(screen === 'pip' ? <GamePipHost /> : <App />);
