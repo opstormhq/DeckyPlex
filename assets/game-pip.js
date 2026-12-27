@@ -102,7 +102,7 @@
         if (command.seek_sequence !== seekSequence && typeof command.position === 'number') {
           seekSequence = command.seek_sequence;
           if (command.action === 'commit') video.pause();
-          if (command.action === 'commit' || command.action === 'seek' || Math.abs(video.currentTime - command.position) > 1.5) {
+          if (command.action === 'seek' || Math.abs(video.currentTime - command.position) > 0.1) {
             seek(command.position);
           }
         }

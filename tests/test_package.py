@@ -448,7 +448,7 @@ class PackageTests(unittest.IsolatedAsyncioTestCase):
                       "applied_sequence": 1})
         self.assertEqual(video.snapshot()["position"], 128)
         self.assertTrue(video.snapshot()["settled"])
-        self.assertEqual(video.fullscreen_hls(), (upstream, manifest.decode()))
+        self.assertEqual(video.fullscreen_stream(), ({"kind": "hls", "url": upstream}, manifest.decode()))
         self.assertTrue(video.command("seek", 210, False))
         video.update({"status": "paused", "stream_path": route, "position": 130, "seek_sequence": 1,
                       "applied_sequence": 1})
@@ -456,6 +456,28 @@ class PackageTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(video.snapshot()["settled"])
         video.update({"status": "paused", "position": 210, "seek_sequence": 2, "applied_sequence": 2})
         self.assertTrue(video.snapshot()["settled"])
+
+    async def test_pip_round_trip_keeps_the_selected_plex_session(self):
+        self.plex_transport(lambda *_: None)
+        await self.plugin.connect_local_server("test.invalid")
+        settings = await self.plugin.set_settings({"over_game_pip": True})
+        source = await self.plugin.get_media_source("31")
+        url = source["streams"][0]["fallback_url"]
+        server_id = settings["selected_server_id"]
+        selection = {"key": source["handoff_key"], "url": url}
+        rejected = await self.plugin.start_game_pip("31", server_id, source["quality"], 125, 50, False,
+                                                    reuse={**selection, "url": url + "&unrelated=1"})
+        self.assertIn("error", rejected)
+        opened = await self.plugin.start_game_pip("31", server_id, source["quality"], 125, 50, False, reuse=selection)
+        self.addAsyncCleanup(self.plugin.stop_game_pip, opened["id"])
+        video = self.plugin._game_video
+        self.assertEqual(len(video.config["streams"]), 1)
+        route = video.config["streams"][0]["url"]
+        self.assertEqual(video.urls[route.removeprefix(f"/{video.id}/media/")], url)
+        video.update({"status": "paused", "position": 125, "stream_path": route})
+        resumed = await self.plugin.get_game_pip_resume_stream(opened["id"])
+        self.assertEqual(resumed["url"], url)
+        self.assertNotEqual(resumed["handoff_key"], source["handoff_key"])
 
     def test_pip_falls_back_when_handoff_manifest_has_an_unrelated_origin(self):
         manifest = b"#EXTM3U\nhttp://another.invalid/video/:/transcode/universal/session/foreign/seg1.ts\n"
