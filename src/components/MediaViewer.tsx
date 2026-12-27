@@ -1052,7 +1052,7 @@ export function MediaViewer({
 
   const seek = (target: number) => {
     const video = videoRef.current;
-    if (!video || !duration || error) return;
+    if (!video || !duration || error || handoff.current) return;
     const time = Math.max(0, Math.min(target, duration));
     video.currentTime = time;
     setPosition(time);
@@ -1060,7 +1060,7 @@ export function MediaViewer({
 
   const togglePlayback = () => {
     const video = videoRef.current;
-    if (!video || error) return;
+    if (!video || error || handoff.current) return;
     suspended.current = false;
     playAfterLoad.current = video.paused;
     if (video.paused) void video.play().catch(() => {});
@@ -1135,22 +1135,24 @@ export function MediaViewer({
     setPipLoading(true);
     setPipError('');
     const attempt = new AbortController();
+    const wasPlaying = !video.paused && !video.ended;
     handoff.current = attempt;
+    video.pause();
     try {
       const activeHls = activeHlsStream();
       const reuse = activeHls ? { key: activeHls.handoff_key, manifest: activeHls.manifest } : undefined;
       await startGamePip({
         item, serverId: media.server_id, quality: media.quality || 'auto',
-        position: video.currentTime, volume, muted, episodes: episodeQueueReady ? episodes : undefined,
+        position: video.currentTime, playing: wasPlaying, volume, muted, episodes: episodeQueueReady ? episodes : undefined,
         preferredSource: activeHls?.handoff_source ?? sourceName, mediaIndex,
         reuse,
-      }, attempt.signal, () => ({ position: video.currentTime, playing: !video.paused && !video.ended }));
+      }, attempt.signal);
       if (attempt.signal.aborted) return;
       transferred.current = true;
-      video.pause();
       close();
     } catch (error) {
       if (!attempt.signal.aborted) {
+        if (wasPlaying && videoRef.current === video) void video.play().catch(revealControls);
         const message = error instanceof Error ? error.message : 'Could not open the over-game video.';
         if (fromQuickPlayer) void toaster.toast({ title: 'DeckyPlex', body: message });
         else setPipError(message);
