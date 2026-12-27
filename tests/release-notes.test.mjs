@@ -7,15 +7,17 @@ import { test } from 'node:test';
 import { analyzeCommits } from '@semantic-release/commit-analyzer';
 import { generateNotes } from '../scripts/generate-release-notes.mjs';
 
-test('CI-only merges skip the release and fixes still get a patch bump', async () => {
+test('CI-only merges skip releases, fixes get patches, and features get minor releases', async () => {
   const config = JSON.parse(readFileSync(new URL('../.releaserc.json', import.meta.url), 'utf8'));
   const [, rules] = config.plugins.find((plugin) => plugin[0] === '@semantic-release/commit-analyzer');
   const ci = { hash: '1', message: 'ci: switch to semantic-release (#7)' };
   const fix = { hash: '2', message: 'fix: restore controller focus' };
+  const feature = { hash: '3', message: 'feat: limit video resolution to the active display' };
   const context = { cwd: process.cwd(), logger: { log() {} } };
 
   assert.equal(await analyzeCommits(rules, { ...context, commits: [ci] }), null);
   assert.equal(await analyzeCommits(rules, { ...context, commits: [ci, fix] }), 'patch');
+  assert.equal(await analyzeCommits(rules, { ...context, commits: [ci, fix, feature] }), 'minor');
 });
 
 test('release notes include fixes from skipped drafts and omit routine CI', async (t) => {
