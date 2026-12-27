@@ -129,6 +129,7 @@ function alphabetGroup(title: string) {
   return /^[A-Z]$/.test(initial) ? initial : '#';
 }
 type VideoHomeRow = typeof VIDEO_HOME_ROWS[number]['id'];
+export type VideoBrowserOrigin = { itemId?: string; scrollTop: number; homeRow?: VideoHomeRow; tab?: BrowserTab };
 type HomeRecentOffsets = Record<string, number | null>;
 type VideoHomeShelf = { items: LibraryItem[]; error?: string; recentOffsets?: HomeRecentOffsets; paging?: boolean; pageError?: boolean };
 type VideoHomeData = Partial<Record<VideoHomeRow, VideoHomeShelf>>;
@@ -285,7 +286,7 @@ const LibraryBrowser = memo(function LibraryBrowser({
   const tabLoadRequestId = useRef(0);
   const restoringHistoryRef = useRef(false);
   const enterContentPending = useRef(false);
-  const viewerOrigin = useRef<{ itemId?: string; scrollTop: number; homeRow?: VideoHomeRow }>({ scrollTop: 0 });
+  const viewerOrigin = useRef<VideoBrowserOrigin>({ scrollTop: 0 });
 
   const cancelContentScroll = useCallback(() => {
     if (contentScrollAnimation.current) window.cancelAnimationFrame(contentScrollAnimation.current.frame);
@@ -478,7 +479,8 @@ const LibraryBrowser = memo(function LibraryBrowser({
   };
 
   const restoreBrowserFocus = () => {
-    const { itemId, scrollTop, homeRow } = viewerOrigin.current;
+    const { itemId, scrollTop, homeRow, tab } = viewerOrigin.current;
+    if (tab && tabs.some(category => category.key === tab)) selectTab(tab);
     pendingFocusId.current = itemId;
     pendingHomeRow.current = homeRow;
     pendingScrollTop.current = itemId ? scrollTop : undefined;
@@ -810,11 +812,15 @@ const LibraryBrowser = memo(function LibraryBrowser({
   useEffect(() => {
     if (!serverId) return;
     const restoreVideo = () => {
-      const resume = takeGamePipFullscreen(serverId) ?? takePausedVideo(serverId);
+      const pipResume = takeGamePipFullscreen(serverId);
+      const resume = pipResume ?? takePausedVideo(serverId);
       if (!resume) return;
       setViewerMinimized(false);
       setViewerSession(session => session + 1);
-      viewerOrigin.current = { scrollTop: contentRef.current?.scrollTop || 0 };
+      viewerOrigin.current = resume.browserOrigin ?? {
+        itemId: pipResume?.item.id,
+        scrollTop: contentRef.current?.scrollTop || 0,
+      };
       setViewerQueue(resume.episodes?.length ? resume.episodes : null);
       setViewerResume(resume);
       setViewerPresentation({ fullscreen: true, controlsHidden: resume.playing, volume: resume.volume, muted: resume.muted });
@@ -1430,7 +1436,7 @@ const LibraryBrowser = memo(function LibraryBrowser({
       ? queueFromEpisode(items.filter(entry => entry.type === 'episode'), item.id) : undefined);
     setViewerQueue(queue?.length ? queue : null);
     viewerOrigin.current = { itemId: collectionQueue ? focusedItemId.current : item.id, scrollTop: contentRef.current?.scrollTop || 0,
-      homeRow: !subView && activeTabRef.current === 'videoHome' ? focusedHomeRow.current : undefined };
+      tab: activeTabRef.current, homeRow: !subView && activeTabRef.current === 'videoHome' ? focusedHomeRow.current : undefined };
     setViewerItem(item);
   }, [items, pausedVideo, serverId, subView?.mediaType, lightTheme]);
 
@@ -2540,7 +2546,7 @@ const LibraryBrowser = memo(function LibraryBrowser({
       {viewerItem && <MediaViewer key={`${viewerItem.id}:${viewerSession}`} item={viewerItem}
         subtitle={viewerItem.grandparentTitle || viewerItem.parentTitle}
         photo={viewerItem.type === 'photo'} initialVolume={localVolume} saveVolume={setLocalVolume} initialPlayback={viewerResume}
-        initialPosition={viewerStartPosition}
+        browserOrigin={viewerOrigin.current} initialPosition={viewerStartPosition}
         initialPresentation={viewerPresentation} close={closeMedia}
         minimized={viewerMinimized} onMinimizedChange={(minimized, queue) => {
           setViewerMinimized(minimized);

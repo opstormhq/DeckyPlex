@@ -35,14 +35,12 @@ def _seconds(value):
 
 
 class GameVideo:
-    def __init__(self, plex, source, position, volume, muted, preferred_source="", active_manifest=None,
-                 source_identity=None):
+    def __init__(self, plex, source, position, volume, muted, preferred_source=""):
         self.id = secrets.token_urlsafe(32)
         self.plex = plex
-        self.source_identity = source_identity
         self.streams_by_route = {}
-        self.hls_manifests = {}
-        self.active_stream = None
+        self.transcode_starts = {}
+        self.active_source = ""
         self.origin = urlsplit(plex.base_url)
         self.lock = threading.Lock()
         self.closed = threading.Event()
@@ -68,33 +66,17 @@ class GameVideo:
                 continue
             name = {"audio-conversion": "hls-audio", "direct-stream": "hls-copy"}.get(stream.get("mode"), kind)
             route = self._media_url(stream["url"])
-            streams.append({"kind": kind, "url": route, "name": name})
-            self.streams_by_route[route] = {field: stream[field] for field in ("kind", "url", "mode") if field in stream}
-            if kind == "hls":
-                if stream.get("fallback_url"):
-                    fallback = self._media_url(stream["fallback_url"])
-                    self.streams_by_route[fallback] = {**self.streams_by_route[route], "url": stream["fallback_url"]}
-                    streams.append({"kind": kind, "url": fallback, "name": "hls-proxy"})
+            streams.append({"kind": kind, "url": route, "name": name, "video_codec": stream.get("video_codec")})
+            self.streams_by_route[route] = name
+            if kind in ("hls", "http"):
+                self.transcode_starts[stream["url"]] = threading.Lock()
+        if preferred_source == "hls-proxy":
+            preferred_source = "hls"
         streams.sort(key=lambda candidate: candidate["name"] != preferred_source)
-        self.handoff_manifest = None
-        if active_manifest:
-            try:
-                upstream, content = active_manifest
-                self.handoff_manifest = self._playlist(upstream, content, session_only=True)
-            except (ValueError, UnicodeError):
-                # A manifest from a different endpoint cannot be relayed.
-                pass
-            else:
-                route = f"/{self.id}/handoff.m3u8"
-                selected = next(stream for stream in self.streams_by_route.values() if stream["url"] == upstream)
-                self.streams_by_route[route] = selected
-                self.remember_hls_manifest(upstream, content)
-                streams.insert(0, {"kind": "hls", "url": route, "name": "hls-active"})
         self.config = {
             "streams": streams,
             "position": self.position,
-            "volume": self.control["volume"],
-            "muted": muted is True,
+            "duration": self.media_duration,
         }
         self.http = ThreadingHTTPServer(("127.0.0.1", 0), _GameVideoHandler)
         self.http.video = self
@@ -116,7 +98,7 @@ class GameVideo:
                 self.keys[upstream] = key
         return f"/{self.id}/media/{key}"
 
-    def _playlist(self, upstream, content, session_only=False):
+    def _playlist(self, upstream, content):
         session = {name: value for name, value in parse_qsl(urlsplit(upstream).query)
                    if name in SESSION_HEADERS}
 
@@ -124,8 +106,6 @@ class GameVideo:
             if uri.startswith("data:"):
                 return uri
             target = urlsplit(urljoin(upstream, uri))
-            if session_only and not target.path.startswith("/video/:/transcode/universal/session/"):
-                raise ValueError("Expected a Plex session playlist")
             query = parse_qsl(target.query, keep_blank_values=True)
             keys = {name for name, _ in query}
             query.extend((name, value) for name, value in session.items() if name not in keys)
@@ -170,22 +150,15 @@ class GameVideo:
             return {"status": status, "position": self.position, "duration": self.duration,
                     "code": code[-96:], "committed": self.committed,
                     "settled": self.applied_sequence == self.control["sequence"],
-                    "playRequested": self.control["playing"]}
+                    "playRequested": self.control["playing"], "source": self.active_source}
 
-    def remember_hls_manifest(self, upstream, content):
-        if (not self.source_identity or len(content) > 65536
-                or not any(stream["kind"] == "hls" and stream["url"] == upstream for stream in self.streams_by_route.values())):
-            return
-        manifest = content.decode("utf-8-sig")
-        if manifest.lstrip().startswith("#EXTM3U"):
-            with self.lock:
-                self.hls_manifests[upstream] = manifest
-
-    def fullscreen_stream(self):
-        with self.lock:
-            if self.closed.is_set() or self.status not in ("playing", "paused") or not self.active_stream:
-                return None
-            return self.active_stream, self.hls_manifests.get(self.active_stream["url"])
+    def prepare_transcode(self, upstream):
+        lock = self.transcode_starts.get(upstream)
+        if lock:
+            with lock:
+                if upstream in self.transcode_starts and not self.closed.is_set():
+                    self.plex.prepare_video_transcode(upstream)
+                    self.transcode_starts.pop(upstream, None)
 
     def record_upstream_error(self, code):
         with self.lock:
@@ -198,12 +171,15 @@ class GameVideo:
             if status in ("waiting", "ready", "playing", "paused", "ended", "error"):
                 self.status = status
                 route = data.get("stream_path")
-                self.active_stream = self.streams_by_route.get(route) if isinstance(route, str) else None
+                self.active_source = self.streams_by_route.get(route, "") if isinstance(route, str) else ""
                 if self.control["audible"] and status in ("playing", "paused"):
                     self.committed = self.committed or data.get("applied_sequence") == self.control["sequence"]
-                if data.get("seek_sequence", 0) == self.control["seek_sequence"]:
+                if (data.get("seek_sequence", 0) == self.control["seek_sequence"]
+                        and data.get("applied_sequence") == self.control["sequence"]):
                     self.position = _seconds(data.get("position"))
-                    self.applied_sequence = data.get("applied_sequence")
+                    self.applied_sequence = self.control["sequence"]
+                else:
+                    self.applied_sequence = None
                 self.duration = self.media_duration or _seconds(data.get("duration")) or self.duration
                 code = data.get("code")
                 if isinstance(code, str) and re.fullmatch(r"[a-zA-Z0-9_.:-]{0,96}", code):
@@ -217,7 +193,7 @@ class GameVideo:
             if action == "activate":
                 if self.status != "ready" or self.control["active"]:
                     return False
-            elif not self.control["active"] or self.status not in ("playing", "paused"):
+            elif not self.control["active"] or self.status not in ("playing", "paused", "waiting", "ready"):
                 return False
             next_control = {**self.control, "sequence": self.control["sequence"] + 1, "active": True, "action": action}
             if action in ("activate", "commit", "playback"):
@@ -225,7 +201,7 @@ class GameVideo:
             if action == "commit":
                 self.committed = False
                 next_control["audible"] = True
-            if action in ("activate", "commit", "seek"):
+            if action == "seek":
                 next_control.update(position=_seconds(position), seek_sequence=self.control["seek_sequence"] + 1)
                 self.position = next_control["position"]
             if action == "volume":
@@ -270,8 +246,6 @@ class _GameVideoHandler(BaseHTTPRequestHandler):
                 self._response(200, "text/html; charset=utf-8", PLAYER_PAGE)
             elif path == "config":
                 self._response(200, "application/json", json.dumps(self.server.video.config).encode())
-            elif path == "handoff.m3u8" and self.server.video.handoff_manifest:
-                self._response(200, "application/vnd.apple.mpegurl", self.server.video.handoff_manifest)
             elif path in ("game-pip.js", "hls.min.js"):
                 self._response(200, "text/javascript", (ASSETS / path).read_bytes())
             elif path and path.startswith("media/"):
@@ -319,6 +293,10 @@ class _GameVideoHandler(BaseHTTPRequestHandler):
             headers["Range"] = self.headers["Range"]
         sent_headers = False
         try:
+            video.prepare_transcode(upstream)
+            if video.closed.is_set():
+                self.send_error(404)
+                return
             with video.plex.session.get(upstream, headers=headers, stream=True, allow_redirects=False,
                                         timeout=video.plex.timeout) as response:
                 if response.status_code not in (200, 206):
@@ -335,7 +313,6 @@ class _GameVideoHandler(BaseHTTPRequestHandler):
                             self.send_error(502)
                             return
                     manifest = video._playlist(upstream, content)
-                    video.remember_hls_manifest(upstream, content)
                     sent_headers = True
                     self._response(200, "application/vnd.apple.mpegurl", manifest)
                     return

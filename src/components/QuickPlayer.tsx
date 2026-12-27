@@ -168,7 +168,7 @@ export function QuickPlayer({ onLogin, onBrowse, onSettings, onExpandPip, onResu
     playEpisode: (id: string) => {
       const item = pausedVideo.resume.episodes?.find(episode => episode.id === id);
       if (!item) return;
-      updatePausedVideo(resume => ({ ...resume, item, position: 0, mediaIndex: 0, activeHls: undefined }));
+      updatePausedVideo(resume => ({ ...resume, item, position: 0, mediaIndex: 0, preferredSource: undefined }));
       onResumeVideo(true);
     },
     removeEpisode: (id: string) => updatePausedVideo(resume => ({ ...resume, episodes: resume.episodes?.filter(episode => episode.id !== id) })),

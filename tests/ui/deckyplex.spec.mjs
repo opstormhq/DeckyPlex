@@ -125,6 +125,23 @@ for (const opens of [true, false]) {
   });
 }
 
+test('PiP startup failure after releasing fullscreen restores its position', async ({ page }) => {
+  const errors = await openFixture(page, 'pip-viewer', { composition: 'store', pipFailure: 'load' });
+  const video = page.locator('video');
+  const popOut = page.getByRole('button', { name: 'Pop out', exact: true });
+  await expect(popOut).toBeEnabled();
+  await video.evaluate(element => element.pause());
+  await popOut.click();
+  const setup = (await actions(page)).find(([event]) => event === 'fullscreen at PiP request');
+  await page.evaluate(() => window.fixture.finishPipSetup(true));
+  await expect(page.getByText('The over-game view did not start playing.')).toBeVisible();
+  await expect(popOut).toBeEnabled();
+  expect(await actions(page)).toContainEqual(['load PiP view', '/pip-view', null]);
+  expect(await video.evaluate(element => element.paused)).toBe(true);
+  expect(await video.evaluate(element => element.currentTime)).toBeCloseTo(setup[1], 1);
+  expect(errors).toEqual([]);
+});
+
 test('returning from PiP waits for the paused timestamp and rejects a ten-second-early HLS start', async ({ page }) => {
   const errors = await openFixture(page, 'pip-return', { composition: 'store' });
   await page.evaluate(() => window.fixture.startPip());
@@ -156,7 +173,7 @@ test('returning from PiP waits for the paused timestamp and rejects a ten-second
   expect(errors).toEqual([]);
 });
 
-test('fullscreen to PiP and back keeps the original stream when Plex offers a different one', async ({ page }) => {
+test('fullscreen to PiP and back releases the old renderer and opens a fresh stream at the same position', async ({ page }) => {
   const errors = await openFixture(page, 'pip-roundtrip', { composition: 'store' });
   const video = page.locator('video');
   const popOut = page.getByRole('button', { name: 'Pop out', exact: true });
@@ -165,15 +182,41 @@ test('fullscreen to PiP and back keeps the original stream when Plex offers a di
   await popOut.click();
   await expect.poll(() => actions(page)).toContainEqual(['close viewer']);
   const start = (await actions(page)).find(([method]) => method === 'start_game_pip');
-  expect(start[9]).toMatchObject({ key: 'fullscreen-stream', url: original });
+  expect(start[9]).toEqual({ key: 'fullscreen-stream', url: original });
+  expect(await actions(page)).toContainEqual(['load PiP view', '/pip-view', null]);
 
   await page.evaluate(async () => {
     window.fixture.setPipStatus({ position: 18 });
     await window.fixture.expandPip();
   });
-  await expect.poll(() => video.evaluate(element => element.currentSrc)).toBe(original);
+  await expect.poll(() => video.evaluate(element => element.currentSrc)).toBe(original + '?session=fresh');
   await expect.poll(() => video.evaluate(element => element.currentTime)).toBeGreaterThanOrEqual(17);
   expect(await video.evaluate(element => element.currentTime)).toBeLessThan(19);
+  expect(errors).toEqual([]);
+});
+
+test('stopping fullscreen after a PiP round trip returns focus to the movie card', async ({ page }) => {
+  const errors = await openFixture(page, 'pip-library', { composition: 'store' });
+  await page.locator('[data-browser-tab="library:2"]').focus();
+  const movie = page.locator('[data-browser-item-id="movie-0"]');
+  await movie.click();
+  const video = page.locator('video');
+  await expect(video).toBeVisible();
+  const popOut = page.getByRole('button', { name: 'Pop out', exact: true });
+  await expect(popOut).toBeEnabled();
+  if (await video.evaluate(element => element.paused)) {
+    await page.getByRole('button', { name: 'Play', exact: true }).click();
+  }
+  await popOut.click();
+  await expect(video).toHaveCount(0);
+
+  await page.evaluate(() => window.fixture.expandPip());
+  await expect(video).toBeVisible();
+  await expect.poll(() => video.evaluate(element => element.paused)).toBe(false);
+  await page.getByRole('button', { name: 'Show controls' }).focus();
+  await page.keyboard.press('Escape');
+  await page.getByText('Stop playback', { exact: true }).click();
+  await expect(movie).toBeFocused();
   expect(errors).toEqual([]);
 });
 

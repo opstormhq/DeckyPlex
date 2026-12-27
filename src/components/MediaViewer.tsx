@@ -1,3 +1,4 @@
+import type { VideoBrowserOrigin } from './BrowserPage';
 import { plexMediaUrl } from './PlexMediaUrl';
 import { useCallback, useEffect, useRef, useState, type CSSProperties } from 'react';
 import { call, getExternalResourceURL, toaster } from '@decky/api';
@@ -9,7 +10,7 @@ import { MdForward10, MdPictureInPictureAlt, MdReplay10 } from 'react-icons/md';
 import { ChoiceDialogBody, ChoiceDialogList, ChoiceDialogRow } from './ChoiceDialog';
 import { InlineSpinner } from './InlineSpinner';
 import { showPlaybackStartDialog } from './PlaybackStartDialog';
-import { reportVideoProgress, startGamePip, type ActiveVideoHls, type VideoItem, type VideoResume } from './GamePip';
+import { reportVideoProgress, startGamePip, type VideoItem, type VideoResume } from './GamePip';
 import { finishPausedVideoResume, refreshPausedViewer, setViewerPlayback, suspendVideoPlayback } from './VideoPlayback';
 import { VideoScrubber } from './VideoScrubber';
 import { episodeLabel, resumePosition } from './VideoQueue';
@@ -20,11 +21,19 @@ import { videoQualityOptions } from './VideoQuality';
 import { PlaybackSlider } from './PlaybackSlider';
 import { ControllerHint } from './ControllerHint';
 
-interface MediaStream extends Partial<ActiveVideoHls> {
+interface MediaStream {
   kind: 'direct' | 'hls' | 'http' | 'image';
   url: string;
   mode?: 'audio-conversion' | 'direct-stream';
   fallback_url?: string;
+  video_codec?: string;
+}
+
+type PlexDecision = { video?: 'copy' | 'transcode'; audio?: 'copy' | 'transcode' };
+
+function streamName(stream: MediaStream | undefined) {
+  return stream?.mode === 'direct-stream' ? 'hls-copy'
+    : stream?.mode === 'audio-conversion' ? 'hls-audio' : stream?.kind || 'source';
 }
 
 interface MediaSource {
@@ -53,6 +62,8 @@ interface MediaSource {
   channels?: number;
   container?: string;
   bitrate?: number;
+  width?: number;
+  height?: number;
   chapters?: VideoChapter[];
   preview_url?: string;
   error?: string;
@@ -232,23 +243,11 @@ export interface VideoPresentation {
   controlsHidden: boolean;
 }
 
-function plexHlsLoader(manifest: URL, proxy: boolean, localConnection: boolean, cachedManifest: string | undefined,
-  rememberManifest: (text: string) => void) {
+function plexHlsLoader(manifest: URL, proxy: boolean, localConnection: boolean) {
   const DefaultLoader = Hls.DefaultConfig.loader;
   return class PlexLoader extends DefaultLoader {
     load(context: LoaderContext, config: LoaderConfiguration, callbacks: LoaderCallbacks<LoaderContext>) {
       const upstream = new URL(context.url, manifest);
-      if (cachedManifest && context.responseType === 'text' && upstream.href === manifest.href) {
-        const now = performance.now();
-        this.stats.loaded = this.stats.total = cachedManifest.length;
-        this.stats.loading = { start: now, first: now, end: now };
-        queueMicrotask(() => {
-          if (this.stats.aborted) return;
-          rememberManifest(cachedManifest);
-          callbacks.onSuccess({ url: manifest.href, data: cachedManifest, code: 200 }, this.stats, context, null);
-        });
-        return;
-      }
       if (upstream.origin !== manifest.origin || !upstream.pathname.startsWith('/video/:/transcode/')) {
         super.load(context, config, callbacks);
         return;
@@ -265,10 +264,6 @@ function plexHlsLoader(manifest: URL, proxy: boolean, localConnection: boolean, 
         ...callbacks,
         // hls.js resolves relative playlist and segment paths from the response URL.
         onSuccess: (response, stats, sourceContext, details) => {
-          if (upstream.pathname === manifest.pathname && upstream.search === manifest.search
-              && typeof response.data === 'string' && response.data.length <= 65536) {
-            rememberManifest(response.data);
-          }
           callbacks.onSuccess(proxied ? { ...response, url } : response, stats, proxied ? context : sourceContext, details);
         },
       });
@@ -279,7 +274,7 @@ function plexHlsLoader(manifest: URL, proxy: boolean, localConnection: boolean, 
 export function MediaViewer({
   item, subtitle, photo, initialVolume, saveVolume, initialPlayback, initialPosition, initialPresentation, close, minimized, onMinimizedChange, episodes, episodeQueueReady,
   playEpisode, removeEpisode, onPlaying,
-  overGamePip, autoplay = true, lightTheme = false,
+  overGamePip, browserOrigin, autoplay = true, lightTheme = false,
 }: {
   item: VideoItem;
   subtitle?: string;
@@ -298,6 +293,7 @@ export function MediaViewer({
   removeEpisode: (itemId: string) => void;
   onPlaying: () => void;
   overGamePip: boolean;
+  browserOrigin?: VideoBrowserOrigin;
   lightTheme?: boolean;
   autoplay?: boolean;
 }) {
@@ -310,7 +306,10 @@ export function MediaViewer({
   const pauseChoiceRef = useRef<HTMLDivElement>(null);
   const nativeFullscreen = useRef<Promise<void> | null>(null);
   const restoreControlsFocus = useRef(false);
-  const handoffManifest = useRef('');
+  const releaseStream = useRef<(() => void) | null>(null);
+  const seekStream = useRef<((position: number) => void) | null>(null);
+  const seekTarget = useRef<number | undefined>(undefined);
+  const presentedPosition = useRef<number | undefined>(undefined);
   const retryButtonRef = useRef<HTMLDivElement>(null);
   const playRef = useRef<HTMLDivElement>(null);
   const settingsButtonRef = useRef<HTMLDivElement>(null);
@@ -319,6 +318,7 @@ export function MediaViewer({
   const optionsOrigin = useRef<'settings' | 'captions' | null>(null);
   const offset = useRef(initialPlayback?.position ?? initialPosition ?? 0);
   const returningFromPiP = useRef(initialPlayback?.fromGamePip === true);
+  const preferredSource = useRef(initialPlayback?.preferredSource);
   const failedStreams = useRef<string[]>([]);
   const firstSource = useRef(true);
   const workingQuality = useRef('');
@@ -386,10 +386,10 @@ export function MediaViewer({
   const [qualityNotice, setQualityNotice] = useState('');
   const [retryingStart, setRetryingStart] = useState(false);
   const [videoSize, setVideoSize] = useState('');
+  const [plexDecision, setPlexDecision] = useState<PlexDecision>();
 
   const stream = media?.streams?.[streamIndex];
-  const sourceName = stream?.manifest ? 'hls-active' : proxyHls ? 'hls-proxy' : stream?.mode === 'direct-stream' ? 'hls-copy'
-    : stream?.mode === 'audio-conversion' ? 'hls-audio' : stream?.kind || 'source';
+  const sourceName = proxyHls ? 'hls-proxy' : streamName(stream);
   const mediaDuration = (media?.duration_ms || 0) / 1000;
   const episodeIndex = episodes.findIndex(episode => episode.id === itemId);
   const next = episodeIndex >= 0 ? episodes[episodeIndex + 1] : undefined;
@@ -625,24 +625,13 @@ export function MediaViewer({
     void (prepared ? Promise.resolve(prepared) : fetchVideoSource(itemId, requestedQuality, mediaIndex))
       .then(result => {
         if (!active) return;
-        if (returningFromPiP.current && initialPlayback?.activeStream) {
-          if (result.server_id !== initialPlayback.serverId || result.quality !== initialPlayback.quality) {
-            throw new Error('The Plex connection changed while opening fullscreen.');
-          }
-          const stream = initialPlayback.activeStream;
-          result = { ...result, streams: [{ ...stream, proxy: stream.kind === 'hls' && !result.local_connection }] };
+        if (returningFromPiP.current && initialPlayback
+            && (result.server_id !== initialPlayback.serverId || result.quality !== initialPlayback.quality)) {
+          throw new Error('The Plex connection changed while opening fullscreen.');
         }
-        const activeHls = firstSource.current ? initialPlayback?.activeHls : undefined;
-        if (activeHls && result.server_id === initialPlayback?.serverId && result.quality === initialPlayback?.quality) {
-          const saved = new URL(activeHls.url);
-          const sameConnection = result.streams.some(candidate => {
-            if (candidate.kind !== 'hls') return false;
-            const fresh = new URL(candidate.url);
-            return saved.origin === fresh.origin
-              && saved.searchParams.get('X-Plex-Token') === fresh.searchParams.get('X-Plex-Token');
-          });
-          if (sameConnection) result = { ...result, streams: [{ kind: 'hls', ...activeHls }, ...result.streams] };
-        }
+        const preferred = preferredSource.current === 'hls-proxy' ? 'hls' : preferredSource.current;
+        if (preferred) result = { ...result, streams: result.streams.slice().sort((a, b) =>
+          Number(streamName(b) === preferred) - Number(streamName(a) === preferred)) };
         const episode = item.type === 'episode';
         const offerResume = firstSource.current && (item.type === 'movie' || episode) && !initialPlayback
           && !initialPresentation && initialPosition === undefined;
@@ -731,7 +720,6 @@ export function MediaViewer({
     if (photo || !stream) return;
     const video = videoRef.current;
     if (!video) return;
-    handoffManifest.current = '';
 
     let active = true;
     let succeeded = false;
@@ -740,6 +728,10 @@ export function MediaViewer({
     let checkedAudio = false;
     let sought = false;
     let hls: Hls | null = null;
+    let frameRequest: number | undefined;
+    let seekTimeout: number | undefined;
+    presentedPosition.current = undefined;
+    const displayedTime = () => presentedPosition.current ?? video.currentTime;
     const initialPosition = offset.current;
     const returning = returningFromPiP.current;
     const quality = media?.quality || requestedQuality || 'auto';
@@ -751,7 +743,8 @@ export function MediaViewer({
     setPlaying(false);
     setError('');
     setVideoSize('');
-    const fail = (detail: string, code: string, network = false) => {
+    setPlexDecision(undefined);
+    const fail = (detail: string, code: string, network = false, position?: number) => {
       if (!active || failed) return;
       failed = true;
       log(quality, source, 'failed', code);
@@ -761,7 +754,8 @@ export function MediaViewer({
       }
       failedStreams.current.push(detail);
       hadNetworkFailure.current ||= network;
-      offset.current = succeeded ? video.currentTime || initialPosition : initialPosition;
+      offset.current = position ?? seekTarget.current ?? (succeeded ? displayedTime() : initialPosition);
+      if (succeeded) playAfterLoad.current = !video.paused && !video.ended;
       if (network && stream.fallback_url && !proxyHls) {
         setProxyHls(true);
       } else if (media?.streams?.[streamIndex + 1]) {
@@ -790,15 +784,24 @@ export function MediaViewer({
       }
     };
     const onCanPlay = async () => {
-      if (!active || failed || video.seeking || video.readyState < HTMLMediaElement.HAVE_FUTURE_DATA) return;
+      if (!active || failed || video.seeking || video.readyState < HTMLMediaElement.HAVE_CURRENT_DATA) return;
       if (succeeded) {
-        setLoading(false);
+        const target = seekTarget.current;
+        if (target !== undefined) {
+          if (Math.abs(displayedTime() - target) > 1 || Math.abs(video.currentTime - target) > 1) return;
+          window.clearTimeout(seekTimeout);
+          seekTarget.current = undefined;
+          currentPlayback.current.time = displayedTime();
+          setPosition(displayedTime());
+        }
+        setBuffering(false);
         return;
       }
+      if (video.readyState < HTMLMediaElement.HAVE_FUTURE_DATA) return;
       if (starting) return;
       const target = targetPosition();
-      const distance = Math.abs(video.currentTime - (returning ? initialPosition : target));
-      if ((target > 0 || returning) && distance > (returning ? 1 : 2)) {
+      const distance = Math.abs(video.currentTime - target);
+      if ((target > 0 || returning) && distance > 0.5) {
         if (returning) startupStage = 'position';
         if (!sought && Array.from({ length: video.seekable.length }, (_, index) => index)
           .some(index => video.seekable.start(index) <= target && target < video.seekable.end(index))) {
@@ -806,9 +809,9 @@ export function MediaViewer({
           video.currentTime = target;
           return;
         }
-        // Regular seeks can start on a nearby keyframe. PiP returns must stay within a second.
-        if (returning || !hls || distance > (hls.levels[hls.currentLevel]?.details?.targetduration || 2)) return;
+        return;
       }
+      if ((target > 0 || returning) && Math.abs(displayedTime() - target) > 1) return;
       starting = true;
       if (playAfterLoad.current && video.paused) {
         try {
@@ -826,7 +829,12 @@ export function MediaViewer({
       if (!active || failed) return;
       succeeded = true;
       returningFromPiP.current = false;
+      preferredSource.current = undefined;
       window.clearTimeout(timeout);
+      setBuffering(false);
+      currentPlayback.current.time = video.currentTime;
+      setPosition(video.currentTime);
+      if (video.videoWidth && video.videoHeight) setVideoSize(`${video.videoWidth} × ${video.videoHeight}`);
       setLoading(false);
       if (initialPlayback) finishPausedVideoResume(initialPlayback);
       setRetryingStart(false);
@@ -843,16 +851,44 @@ export function MediaViewer({
     };
     const checkAudio = () => {
       if (checkedAudio || !succeeded || stream.kind !== 'direct' || !media?.has_audio || video.muted
-          || !video.volume || video.currentTime - initialPosition < 4) return;
+          || !video.volume || !Array.from({ length: video.played.length }, (_, index) =>
+            video.played.end(index) - video.played.start(index)).some(elapsed => elapsed >= 4)) return;
       checkedAudio = true;
       // Chromium exposes this counter on builds that can report decoded audio.
       const bytes = (video as HTMLVideoElement & { webkitAudioDecodedByteCount?: number }).webkitAudioDecodedByteCount;
       if (bytes === 0) fail('The original stream did not decode audio.', 'direct-no-decoded-audio');
     };
+    const rememberFrame: VideoFrameRequestCallback = (_now, frame) => {
+      if (!active || failed) return;
+      presentedPosition.current = frame.mediaTime;
+      if (!succeeded || seekTarget.current !== undefined) void onCanPlay();
+      if (active) frameRequest = video.requestVideoFrameCallback(rememberFrame);
+    };
+    const onSeeking = () => {
+      if (!hls || !succeeded || failed || seekTarget.current !== undefined || handoff.current) return;
+      const previous = presentedPosition.current ?? currentPlayback.current.time;
+      if (Math.abs(video.currentTime - previous) > 1.5) {
+        fail('Playback skipped over an unbuffered part of the video.', 'unexpected-seek', false, previous);
+      }
+    };
+    seekStream.current = time => {
+      const target = Number.isFinite(video.duration) ? Math.min(time, Math.max(0, video.duration - 0.1)) : time;
+      seekTarget.current = target;
+      window.clearTimeout(seekTimeout);
+      setBuffering(true);
+      setPosition(target);
+      seekTimeout = window.setTimeout(() => {
+        fail('The player could not seek to that position.', 'seek-timeout', false, target);
+      }, 8000);
+      video.currentTime = target;
+      void onCanPlay();
+    };
+    frameRequest = video.requestVideoFrameCallback?.(rememberFrame);
     video.addEventListener('error', onError);
     video.addEventListener('loadedmetadata', onMetadata, { once: true });
     video.addEventListener('canplay', onCanPlay);
     video.addEventListener('seeked', onCanPlay);
+    video.addEventListener('seeking', onSeeking);
     video.addEventListener('timeupdate', checkAudio);
 
     const url = (proxyHls && stream.fallback_url) || stream.url;
@@ -862,22 +898,34 @@ export function MediaViewer({
       loadStarted = true;
       startTimer(stream.kind === 'hls' ? 10000 : 15000);
       if (stream.kind === 'hls' && Hls.isSupported()) {
-        const manifest = new URL(url);
+        const manifest = new URL(url, window.location.href);
         hls = new Hls({
           enableWorker: false,
           startPosition: initialPosition,
-          loader: plexHlsLoader(manifest, proxyHls || stream.proxy === true, media?.local_connection === true, stream.manifest, text => {
-            if (active) handoffManifest.current = text;
-          }),
+          loader: plexHlsLoader(manifest, proxyHls, media?.local_connection === true),
         });
-        if (returning) hls.on(Hls.Events.BUFFER_APPENDED, onCanPlay);
+        hls.on(Hls.Events.BUFFER_APPENDED, onCanPlay);
         hls.on(Hls.Events.MANIFEST_PARSED, () => {
           if (!active || failed || succeeded) return;
           startupStage = 'segments';
           startTimer(stream.mode || qualityAttempt.current ? 12000 : 20000);
         });
+        hls.on(Hls.Events.LEVEL_LOADED, (_event, { details }) => {
+          // A shorter VOD playlist starting later in the file cannot preserve the seek timeline.
+          if (!succeeded && !details.live && details.startSN > 0 && mediaDuration - details.totalduration > 2) {
+            fail('Plex returned a playlist missing the beginning of the video.', 'trimmed-playlist');
+          }
+        });
         hls.on(Hls.Events.ERROR, (_event, data) => {
-          if (!data.fatal) return;
+          if (!data.fatal) {
+            if (data.details === Hls.ErrorDetails.BUFFER_SEEK_OVER_HOLE && succeeded) {
+              const target = seekTarget.current ?? displayedTime();
+              if (video.currentTime - target > 1) {
+                fail('Plex returned a gap in the video stream.', 'hls-timeline-gap', false, target);
+              }
+            }
+            return;
+          }
           const status = data.response?.code || 0;
           const network = data.type === Hls.ErrorTypes.NETWORK_ERROR;
           fail(`Plex HLS: ${data.details}${status ? ` (HTTP ${status})` : ''}.`,
@@ -893,32 +941,43 @@ export function MediaViewer({
         video.load();
       }
     };
-    const resumedEpisode = item.type === 'episode' && initialPosition > 0;
-    const session = (media?.local_connection || resumedEpisode || proxyHls) && !stream.handoff_key && !stream.manifest
-      && (stream.kind === 'hls' || stream.kind === 'http')
-      ? new URL(url).searchParams.get('transcodeSessionId') : null;
-    if (session && media?.handoff_key) {
-      // Keep playing even on older PMS versions that don't answer the decision endpoint.
-      timeout = window.setTimeout(load, 2000);
-      void call('prepare_video_transcode', media.handoff_key, session).then(load, load);
-    } else {
-      load();
-    }
-
-    return () => {
+    const dispose = () => {
+      if (!active) return;
       active = false;
       window.clearTimeout(timeout);
+      window.clearTimeout(seekTimeout);
+      if (frameRequest !== undefined) video.cancelVideoFrameCallback?.(frameRequest);
+      seekStream.current = null;
+      seekTarget.current = undefined;
       video.removeEventListener('error', onError);
       video.removeEventListener('loadedmetadata', onMetadata);
       video.removeEventListener('canplay', onCanPlay);
       video.removeEventListener('seeked', onCanPlay);
+      video.removeEventListener('seeking', onSeeking);
       video.removeEventListener('timeupdate', checkAudio);
       hls?.destroy();
       video.pause();
       video.removeAttribute('src');
       video.load();
+      if (releaseStream.current === dispose) releaseStream.current = null;
     };
-  }, [photo, media, stream, streamIndex, proxyHls, sourceName, requestedQuality, initialPlayback, item.type, log, failPlayback]);
+    releaseStream.current = dispose;
+
+    const session = (stream.kind === 'hls' || stream.kind === 'http') ? new URL(url, window.location.href).searchParams.get('transcodeSessionId') : null;
+    if (stream.kind === 'hls' && stream.video_codec === 'hevc'
+        && !['hvc1.1.6.L153.B0', 'hvc1.2.4.L153.B0'].some(codec => window.MediaSource?.isTypeSupported(`video/mp4; codecs="${codec}"`))) {
+      fail('Steam could not decode HEVC in HLS.', 'hevc-unavailable');
+    } else if (session && media?.handoff_key) {
+      // Older servers may not answer the decision endpoint.
+      timeout = window.setTimeout(load, 3000);
+      void call<[string, string], PlexDecision | undefined>('prepare_video_transcode', media.handoff_key, session)
+        .then(decision => { if (active && !failed) setPlexDecision(decision); })
+        .then(load, load);
+    } else {
+      load();
+    }
+    return dispose;
+  }, [photo, media, stream, streamIndex, proxyHls, sourceName, requestedQuality, initialPlayback, mediaDuration, log, failPlayback]);
 
   useEffect(() => {
     if (!videoRef.current) return;
@@ -1065,9 +1124,7 @@ export function MediaViewer({
   const seek = (target: number) => {
     const video = videoRef.current;
     if (!video || !duration || error || handoff.current) return;
-    const time = Math.max(0, Math.min(target, duration));
-    video.currentTime = time;
-    setPosition(time);
+    seekStream.current?.(Math.max(0, Math.min(target, duration)));
   };
 
   const togglePlayback = () => {
@@ -1130,44 +1187,43 @@ export function MediaViewer({
     setControlsHidden(true);
   };
 
-  const activeHlsStream = (): ActiveVideoHls | undefined => {
-    const key = stream?.handoff_key ?? media?.handoff_key;
-    const manifest = handoffManifest.current;
-    if (stream?.kind !== 'hls' || !key || !manifest) return;
-    return {
-      url: (proxyHls && stream.fallback_url) || stream.url, manifest, handoff_key: key,
-      proxy: proxyHls || stream.proxy,
-      handoff_source: stream.handoff_source ?? (stream.manifest ? 'hls' : sourceName),
-    };
-  };
-
   const playOverGame = async (fromQuickPlayer = false) => {
     const video = videoRef.current;
-    if (!overGamePip || !video || !media?.server_id || handoff.current || loading || error) return;
+    if (!overGamePip || !video || !media?.server_id || !releaseStream.current || handoff.current || loading || error
+        || video.seeking || seekTarget.current !== undefined) return;
     setPipLoading(true);
     setPipError('');
     const attempt = new AbortController();
     const wasPlaying = !video.paused && !video.ended;
+    let released = false;
     handoff.current = attempt;
     video.pause();
+    const position = presentedPosition.current ?? video.currentTime;
+    log(media.quality || 'auto', sourceName, 'waiting',
+      `handoff-frame-${Math.round(position * 1000)}-clock-${Math.round(video.currentTime * 1000)}`);
     try {
-      const activeHls = activeHlsStream();
-      const key = stream?.handoff_key ?? media.handoff_key;
+      const key = media.handoff_key;
       const url = (proxyHls && stream?.fallback_url) || stream?.url;
       if (!key || !url) throw new Error('Could not identify the active video stream.');
-      const reuse = { key, url, manifest: activeHls?.manifest };
       await startGamePip({
         item, serverId: media.server_id, quality: media.quality || 'auto',
-        position: video.currentTime, playing: wasPlaying, volume, muted, episodes: episodeQueueReady ? episodes : undefined,
-        preferredSource: activeHls?.handoff_source ?? sourceName, mediaIndex,
-        reuse,
-      }, attempt.signal);
+        position, playing: wasPlaying, volume, muted, episodes: episodeQueueReady ? episodes : undefined,
+        preferredSource: sourceName, mediaIndex, selection: { key, url }, browserOrigin,
+      }, attempt.signal, () => {
+        releaseStream.current?.();
+        released = true;
+      });
       if (attempt.signal.aborted) return;
       transferred.current = true;
       close();
     } catch (error) {
       if (!attempt.signal.aborted) {
-        if (wasPlaying && videoRef.current === video) void video.play().catch(revealControls);
+        if (released) {
+          offset.current = position;
+          preferredSource.current = sourceName;
+          playAfterLoad.current = wasPlaying;
+          reload();
+        } else if (wasPlaying && videoRef.current === video) void video.play().catch(revealControls);
         const message = error instanceof Error ? error.message : 'Could not open the over-game video.';
         if (fromQuickPlayer) void toaster.toast({ title: 'DeckyPlex', body: message });
         else setPipError(message);
@@ -1185,7 +1241,7 @@ export function MediaViewer({
         const video = videoRef.current;
         if (!viewerRef.current || !video || video.error || !video.readyState || retainedStreamFailed.current
           || resume.item.id !== itemId || resume.mediaIndex !== mediaIndex) return false;
-        if (Math.abs(video.currentTime - resume.position) > 0.1) video.currentTime = resume.position;
+        if (Math.abs(video.currentTime - resume.position) > 0.1) seekStream.current?.(resume.position);
         suspended.current = false;
         playAfterLoad.current = resume.playing;
         currentPlayback.current.time = resume.position;
@@ -1257,11 +1313,14 @@ export function MediaViewer({
   const activeMarker = canControl && !mediaIndex && !optionsPage
     ? markers.find(marker => position >= marker.start && position < marker.end - 0.35) : undefined;
   const sourceLabel = stream?.kind === 'direct' ? 'Direct Play'
-    : stream?.mode === 'direct-stream' ? 'Direct Stream'
-    : stream?.mode === 'audio-conversion' ? 'Direct video · audio conversion' : 'Video transcode';
+    : plexDecision?.video === 'transcode' || !stream?.mode ? 'Video transcode'
+    : plexDecision?.video === 'copy'
+      ? (plexDecision.audio === 'transcode' || stream.mode === 'audio-conversion' ? 'Direct video · audio conversion' : 'Direct Stream')
+      : 'Plex stream';
   const playbackInfo = [
-    stream && [sourceLabel, videoSize].filter(Boolean).join(' · '),
-    media && [media.container?.toUpperCase(), media.video_codec?.toUpperCase(), media.audio_codec?.toUpperCase(),
+    stream && [sourceLabel, videoSize && `${videoSize} playback`].filter(Boolean).join(' · '),
+    media && [media.width && media.height && `${media.width} × ${media.height} source`,
+      media.container?.toUpperCase(), media.video_codec?.toUpperCase(), media.audio_codec?.toUpperCase(),
       media.channels && `${media.channels} source audio channels`].filter(Boolean).join(' · '),
     media?.bitrate ? `${(media.bitrate / 1000).toFixed(1)} Mbps source bitrate` : '',
     media?.subtitle_track ? 'Captions rendered by Plex' : '',
@@ -1355,8 +1414,7 @@ export function MediaViewer({
         setPlaying(false);
         reportPause.current();
         return { item, episodes, serverId: playbackServerId, playing: false, position: savedPosition,
-          quality: requestedQuality || media?.quality || 'auto', volume, muted, mediaIndex,
-          activeHls: !loading && !error ? activeHlsStream() : undefined };
+          quality: requestedQuality || media?.quality || 'auto', volume, muted, mediaIndex, browserOrigin };
       },
       popOut: overGamePip ? () => playOverGame(true) : undefined,
       expand: !fullscreen ? () => {
@@ -1390,8 +1448,6 @@ export function MediaViewer({
             }
           }}
           onWaiting={() => setBuffering(true)}
-          onCanPlay={() => setBuffering(false)}
-          onSeeked={() => setBuffering(false)}
           onPlaying={() => {
             setEnded(false);
             setUpNextCanceled(false);
@@ -1399,7 +1455,7 @@ export function MediaViewer({
             currentPlayback.current.started = true;
             currentPlayback.current.playing = true;
             setLoading(false);
-            setBuffering(false);
+            if (seekTarget.current === undefined) setBuffering(false);
             setPlaying(true);
             onPlayingRef.current();
           }}
@@ -1411,11 +1467,13 @@ export function MediaViewer({
             setEnded(true);
           }}
           onTimeUpdate={event => {
+            if (handoff.current || seekTarget.current !== undefined || event.currentTarget.seeking) return;
             const time = event.currentTarget.currentTime;
             currentPlayback.current.time = time;
             setPosition(time);
           }}
           onDurationChange={event => {
+            if (handoff.current) return;
             const length = event.currentTarget.duration;
             const total = mediaDuration || (Number.isFinite(length) && length > 0 ? length : 0);
             currentPlayback.current.duration = total;
@@ -1510,7 +1568,7 @@ export function MediaViewer({
             {!photo && overGamePip && <Button className="deckyplex-video-control" ref={fullscreen ? fullscreenRef : undefined}
               aria-label={pipLoading ? 'Opening picture-in-picture' : 'Pop out'}
               onOKActionDescription="Pop out"
-              disabled={!canControl || pipLoading} onClick={() => void playOverGame()}>
+              disabled={!canControl || pipLoading || buffering} onClick={() => void playOverGame()}>
               {pipLoading ? <InlineSpinner /> : <MdPictureInPictureAlt aria-hidden="true" size="1.25em" />}
             </Button>}
             {next && <Button className="deckyplex-video-control" aria-label="Next episode" onOKActionDescription="Next episode"
