@@ -1,3 +1,4 @@
+import type { VideoBrowserOrigin } from './BrowserPage';
 import { Component, useEffect, useSyncExternalStore, type ReactNode } from 'react';
 import { call, toaster } from '@decky/api';
 import { Router, findModuleExport, getGamepadNavigationTrees, quickAccessMenuClasses } from '@decky/ui';
@@ -20,6 +21,7 @@ type Playback = {
   committed?: boolean;
   settled?: boolean;
   playRequested?: boolean;
+  source?: string;
 };
 
 export interface VideoItem {
@@ -38,22 +40,6 @@ export interface VideoItem {
   grandparentTitle?: string;
 }
 
-export type ActiveVideoHls = {
-  url: string;
-  manifest: string;
-  handoff_key: string;
-  proxy?: boolean;
-  handoff_source?: string;
-};
-
-type ActiveVideoStream = {
-  kind: 'direct' | 'hls' | 'http';
-  url: string;
-  mode?: 'audio-conversion' | 'direct-stream';
-  manifest?: string;
-  handoff_key: string;
-};
-
 export interface VideoResume {
   item: VideoItem;
   serverId: string;
@@ -64,8 +50,8 @@ export interface VideoResume {
   muted: boolean;
   mediaIndex?: number;
   episodes?: VideoItem[];
-  activeHls?: ActiveVideoHls;
-  activeStream?: ActiveVideoStream;
+  preferredSource?: string;
+  browserOrigin?: VideoBrowserOrigin;
   fromGamePip?: boolean;
 }
 
@@ -91,6 +77,7 @@ interface Overlay {
   clock: number;
   busy: boolean;
   episodes: VideoItem[];
+  browserOrigin?: VideoBrowserOrigin;
   lastReport: number;
   timeline: Promise<unknown>;
 }
@@ -106,7 +93,8 @@ interface PipRequest {
   mediaIndex?: number;
   episodes?: VideoItem[];
   preferredSource?: string;
-  reuse?: { key: string; url: string; manifest?: string };
+  selection?: { key: string; url: string };
+  browserOrigin?: VideoBrowserOrigin;
 }
 
 interface GamePipStore {
@@ -189,6 +177,10 @@ function report(current: Overlay, state: 'playing' | 'paused' | 'stopped') {
 }
 
 export function stopGamePip() {
+  clearGamePip(true);
+}
+
+function clearGamePip(reportStopped: boolean) {
   pipState.revision++;
   pipState.fullscreenRequest = null;
   const current = pipState.overlay;
@@ -200,7 +192,7 @@ export function stopGamePip() {
   } catch {
     // Steam can destroy a browser view before the plugin is notified.
   }
-  if (current.playback) report(current, 'stopped');
+  if (reportStopped && current.playback) report(current, 'stopped');
   void call('stop_game_pip', current.id).catch(() => {});
   publish();
 }
@@ -304,7 +296,7 @@ function poll(current: Overlay) {
         logOverlay(current, 'failed', next.code || 'stream-error');
         throw new Error('The over-game stream stopped.');
       }
-      if (next.status === 'playing' || next.status === 'paused') {
+      if ((next.status === 'playing' || next.status === 'paused') && next.settled !== false) {
         if (!current.lastReport || next.status !== previous?.status
             || (next.status === 'playing' && Date.now() - current.lastReport >= 10000)) {
           current.lastReport = Date.now();
@@ -337,7 +329,7 @@ async function prepareView(current: Overlay, url: string, checkActive: () => voi
   current.view.LoadURL(url);
   browser.SetVisible(true);
   let activated = false;
-  let commitSent: number | undefined;
+  let commitSent = false;
   let phase = 'waiting-for-stream';
   let statusCode = '';
   const deadline = Date.now() + 55000;
@@ -356,18 +348,12 @@ async function prepareView(current: Overlay, url: string, checkActive: () => voi
       browser.NotifyUserActivation?.();
       activated = await control(current.id, 'activate', position, false);
       if (!activated) break;
-    } else if (commitSent !== undefined && status.committed && (status.status === 'playing' || status.status === 'paused')) {
-      const elapsed = playing ? (Date.now() - commitSent) / 1000 : 0;
-      const expected = Math.min(position, status.duration || position);
-      if (status.position < expected - 0.25 || status.position > expected + elapsed + 0.25) {
-        const diagnostic = `position-expected-${Math.round(expected)}-actual-${Math.round(status.position)}`;
-        logOverlay(current, 'failed', diagnostic);
-        throw new Error('The over-game view could not match the playback position.');
-      }
+    } else if (commitSent && status.committed && (status.status === 'playing' || status.status === 'paused')) {
       current.playback = status;
-      logOverlay(current, 'ready', statusCode);
+      const transfer = `handoff-${Math.round(position * 1000)}-to-${Math.round(status.position * 1000)}`;
+      logOverlay(current, 'ready', [transfer, status.source, statusCode].filter(Boolean).join('.').slice(0, 96));
       return;
-    } else if (activated && commitSent === undefined && status.status === 'paused' && status.settled) {
+    } else if (activated && !commitSent && status.status === 'paused' && status.settled) {
       phase = 'commit';
       const expected = Math.min(position, status.duration || position);
       if (Math.abs(status.position - expected) > 1) {
@@ -375,7 +361,7 @@ async function prepareView(current: Overlay, url: string, checkActive: () => voi
         throw new Error('The over-game view could not match the playback position.');
       }
       browser.NotifyUserActivation?.();
-      commitSent = Date.now();
+      commitSent = true;
       if (!await control(current.id, 'commit', position, playing)) break;
       checkActive();
     }
@@ -410,7 +396,7 @@ function findCompositionHook(steam: SteamWindow): CompositionHook | undefined {
   };
 }
 
-export async function startGamePip(request: PipRequest, signal: AbortSignal) {
+export async function startGamePip(request: PipRequest, signal: AbortSignal, releaseSource: () => void) {
   if (pipState.starting || pipState.overlay) throw new Error('Close the over-game video before opening another one.');
   const steam = Router.WindowStore?.GamepadUIMainWindowInstance;
   if (!steam || steam.m_params?.bViaGamescope === false || typeof steam.CreateBrowserView !== 'function') {
@@ -431,7 +417,7 @@ export async function startGamePip(request: PipRequest, signal: AbortSignal) {
     checkActive();
     const result = await call<unknown[], { id?: string; url?: string; error?: string; pip_position?: PipPosition; pip_size?: number; video_autoplay?: boolean }>(
       'start_game_pip', request.item.id, request.serverId, request.quality, request.position, request.volume, request.muted,
-      '', request.preferredSource || '', request.reuse ?? null, request.mediaIndex ?? 0,
+      '', request.preferredSource || '', request.selection ?? null, request.mediaIndex ?? 0,
     );
     id = result?.id;
     checkActive();
@@ -445,7 +431,7 @@ export async function startGamePip(request: PipRequest, signal: AbortSignal) {
     const current: Overlay = {
       id, viewKey: id, steam, view, useComposition, item: request.item, serverId: request.serverId,
       quality: request.quality, volume: request.volume, muted: request.muted, episodes: request.episodes || [],
-      mediaIndex: request.mediaIndex ?? 0, autoplay: result.video_autoplay !== false,
+      mediaIndex: request.mediaIndex ?? 0, autoplay: result.video_autoplay !== false, browserOrigin: request.browserOrigin,
       position: result.pip_position ?? defaultPipPosition, size: result.pip_size ?? defaultPipSize,
       composed: false, bounds: '', busy: false, clock: 0, lastReport: 0, timeline: Promise.resolve(),
     };
@@ -453,6 +439,8 @@ export async function startGamePip(request: PipRequest, signal: AbortSignal) {
     managed = true;
     publish();
     updateBounds(current, steam);
+    checkActive();
+    releaseSource();
     await prepareView(current, result.url, checkActive, request);
     checkActive();
     publish();
@@ -474,7 +462,8 @@ export async function startGamePip(request: PipRequest, signal: AbortSignal) {
 export function toggleGamePipPlayback() {
   const current = pipState.overlay;
   if (current?.playback && !current.busy) {
-    void control(current.id, 'playback', 0, current.playback.status !== 'playing').catch(() => {});
+    const playing = current.playback.playRequested ?? current.playback.status === 'playing';
+    void control(current.id, 'playback', 0, !playing).catch(() => {});
   }
 }
 
@@ -529,7 +518,8 @@ export async function playGamePipEpisode(itemId: string) {
   const initialPosition = resumePosition(item.viewOffset || 0, item.duration || 0);
   try {
     const result = await call<unknown[], { id?: string; url?: string; error?: string }>(
-      'start_game_pip', item.id, current.serverId, current.quality, initialPosition, current.volume, current.muted, current.id,
+      'start_game_pip', item.id, current.serverId, current.quality, initialPosition, current.volume, current.muted,
+      current.id,
     );
     if (pipState.overlay !== current) {
       if (result.id) void call('stop_game_pip', result.id).catch(() => {});
@@ -585,16 +575,13 @@ export async function prepareGamePipFullscreen() {
       } while (Date.now() < deadline);
       if (playback.status !== 'paused' || !playback.settled) throw new Error('PiP did not confirm its pause position.');
     }
-    const activeStream = await call<[string], ActiveVideoStream | null>('get_game_pip_resume_stream', current.id);
-    if (pipState.overlay !== current) return false;
-    if (!activeStream) throw new Error('Could not reuse the PiP stream in fullscreen.');
     const fullscreenRequest: VideoResume = {
       item: current.item, serverId: current.serverId, position: playback.position, playing: wasPlaying,
       quality: current.quality, volume: current.volume, muted: current.muted, episodes: current.episodes, mediaIndex: current.mediaIndex,
-      activeStream, fromGamePip: true,
+      preferredSource: playback.source, browserOrigin: current.browserOrigin, fromGamePip: true,
     };
     current.playback = playback;
-    stopGamePip();
+    clearGamePip(false);
     pipState.fullscreenRequest = fullscreenRequest;
     return true;
   } catch {

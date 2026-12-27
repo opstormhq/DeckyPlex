@@ -107,6 +107,7 @@ class PackageTests(unittest.IsolatedAsyncioTestCase):
             response.status_code = status
             response.url = request.url
             response._content = content.encode()
+            response._content_consumed = True
             return response
 
         self.enterContext(patch.object(requests.Session, "send", reply))
@@ -404,83 +405,146 @@ class PackageTests(unittest.IsolatedAsyncioTestCase):
         target.remove_companion_queue_item("9", "41")
         self.assertEqual([req.method for _session, req in calls], ["GET", "GET", "DELETE"])
 
-    def pip_video(self, *, active_manifest=None):
-        from video_pip import GameVideo
 
-        upstream = ("http://test.invalid:32400/video/:/transcode/universal/start.m3u8"
-                    "?X-Plex-Session-Identifier=fixture-session")
-        source = {"duration_ms": 600_000, "streams": [{"kind": "hls", "url": upstream}]}
-        plex = SimpleNamespace(base_url="http://test.invalid:32400", token="", local_connection=True)
-        handoff = (upstream, active_manifest) if active_manifest is not None else None
-        video = GameVideo(plex, source, 125, 50, False, active_manifest=handoff, source_identity=("test-server",))
-        self.addCleanup(video.close)
-        return video, upstream
+    async def test_auto_preserves_selected_uhd_version_and_allows_audio_conversion(self):
+        xml = VIDEO_XML.replace("</Video>", (
+            '<Media width="3840" height="1600" bitrate="7600" videoCodec="hevc" audioCodec="aac" container="mkv">'
+            '<Part id="36" key="/library/parts/36/file.mkv" container="mkv">'
+            '<Stream id="39" streamType="2" codec="aac" default="1" selected="1" channels="6"/>'
+            '</Part></Media></Video>'
+        ))
+        self.plex_transport(lambda _req, url: (200, xml) if url.path == "/library/metadata/31" else None)
+        await self.plugin.connect_local_server("test.invalid")
+        source = await self.plugin.get_media_source("31", "auto", 1)
+        self.assertEqual((source["media_index"], source["width"], source["height"]), (1, 3840, 1600))
+        direct, copy, hls, http = source["streams"]
+        self.assertEqual((direct["kind"], urlsplit(direct["url"]).path), ("direct", "/library/parts/36/file.mkv"))
+        self.assertEqual((copy["mode"], copy["video_codec"]), ("audio-conversion", "hevc"))
+        for stream in (copy, hls, http):
+            query = parse_qs(urlsplit(stream["url"]).query)
+            self.assertEqual(query["mediaIndex"], ["1"])
+            self.assertEqual(query["partIndex"], ["0"])
+            self.assertEqual(query["videoResolution"], ["3840x1600"])
+            self.assertEqual(query["offset"], ["0"])
+            self.assertNotIn("maxVideoBitrate", query)
+            self.assertNotIn("videoBitrate", query)
+            profile = query["X-Plex-Client-Profile-Extra"][0]
+            self.assertIn("name=video.width&value=3840", profile)
+            self.assertIn("name=video.height&value=1600", profile)
+        query = parse_qs(urlsplit(copy["url"]).query)
+        self.assertEqual((query["directStream"], query["directStreamAudio"]), (["1"], ["0"]))
+        self.assertIn("videoCodec=hevc", query["X-Plex-Client-Profile-Extra"][0])
+        limited = await self.plugin.get_media_source("31", "720p", 1)
+        self.assertEqual([stream["kind"] for stream in limited["streams"]], ["hls", "http"])
+        query = parse_qs(urlsplit(limited["streams"][0]["url"]).query)
+        self.assertEqual((query["videoResolution"], query["maxVideoBitrate"]), (["1280x720"], ["4000"]))
+        captioned = await self.plugin.get_media_source("31", "auto", 0)
+        query = parse_qs(urlsplit(captioned["streams"][0]["url"]).query)
+        self.assertEqual((query["subtitles"], query["directStream"]), (["burn"], ["0"]))
 
-    def test_pip_relays_an_active_hls_session_and_preserves_position_for_fullscreen(self):
-        manifest = b"#EXTM3U\n/video/:/transcode/universal/session/fixture-session/seg1.ts\n"
-        video, upstream = self.pip_video(active_manifest=manifest)
-        self.assertEqual(video.config["streams"][0]["name"], "hls-active")
-        video.start()
-        opener = build_opener(ProxyHandler({}))
-        with opener.open(f"{video.url}config", timeout=3) as response:
-            config = json.load(response)
-        self.assertEqual(config["position"], 125)
-        route = config["streams"][0]["url"]
-        with opener.open(f"http://{video.address}{route}", timeout=3) as response:
-            self.assertEqual(response.headers.get_content_type(), "application/vnd.apple.mpegurl")
-            rewritten = response.read().decode()
-        self.assertNotIn("test.invalid", rewritten)
-        self.assertIn(f"/{video.id}/media/", rewritten)
-        segment = next(url for url in video.urls.values() if url.endswith("seg1.ts?X-Plex-Session-Identifier=fixture-session"))
-        self.assertEqual(urlsplit(segment).netloc, "test.invalid:32400")
+    def test_audio_options_preserve_video_copy_and_the_requested_audio_track(self):
+        xml = container(
+            '<Video ratingKey="31" key="/library/metadata/31" type="movie" duration="120000">'
+            '<Media videoCodec="hevc" width="3840" height="1600" container="mkv">'
+            '<Part id="31" key="/library/parts/31/file.mkv" container="mkv">'
+            '<Stream id="38" streamType="2" codec="aac" default="1" channels="2"/>'
+            '<Stream id="39" streamType="2" codec="aac" selected="1" channels="2" canNormalizeLoudness="1"/>'
+            '</Part></Media></Video>'
+        )
 
-        def report(data, origin):
-            return Request(f"{video.url}state", data=json.dumps(data).encode(), headers={"Origin": origin})
+        def handler(_request, url):
+            if url.path == "/":
+                return 200, '<MediaContainer machineIdentifier="test-server" version="1.43.4.0"/>'
+            if url.path == "/library/metadata/31":
+                return 200, xml
+            return None
 
-        with self.assertRaises(HTTPError) as rejected:
-            opener.open(report({"status": "ready"}, "https://example.invalid"), timeout=3)
-        self.assertEqual(rejected.exception.code, 404)
-        rejected.exception.close()
-        with opener.open(report({"status": "ready", "position": 125}, f"http://{video.address}"), timeout=3):
-            pass
-        self.assertTrue(video.command("activate", 125, True))
-        video.update({"status": "paused", "stream_path": route, "position": 128, "seek_sequence": 1,
-                      "applied_sequence": 1})
-        self.assertEqual(video.snapshot()["position"], 128)
-        self.assertTrue(video.snapshot()["settled"])
-        self.assertEqual(video.fullscreen_stream(), ({"kind": "hls", "url": upstream}, manifest.decode()))
-        self.assertTrue(video.command("seek", 210, False))
-        video.update({"status": "paused", "stream_path": route, "position": 130, "seek_sequence": 1,
-                      "applied_sequence": 1})
-        self.assertEqual(video.snapshot()["position"], 210, "stale position messages cannot undo a seek")
-        self.assertFalse(video.snapshot()["settled"])
-        video.update({"status": "paused", "position": 210, "seek_sequence": 2, "applied_sequence": 2})
-        self.assertTrue(video.snapshot()["settled"])
+        self.plex_transport(handler, signed_in=True)
+        plex = self.backend.PlexHTTP("http://test.invalid:32400", "fixture-token")
+        source = plex.get_media_source("31", preferences={"video_boost_dialog": True, "video_normalize_loudness": True})
+        self.assertEqual(source["audio_track"], 39)
+        self.assertEqual(source["streams"][0]["mode"], "audio-conversion")
+        query = parse_qs(urlsplit(source["streams"][0]["url"]).query)
+        self.assertEqual((query["directStream"], query["directStreamAudio"]), (["1"], ["0"]))
+        self.assertEqual((query["boostDialog"], query["normalizeLoudness"]), (["1"], ["1"]))
+        self.assertNotIn("direct", [stream["kind"] for stream in source["streams"]])
 
-    async def test_pip_round_trip_keeps_the_selected_plex_session(self):
-        self.plex_transport(lambda *_: None)
+    async def test_pip_prepares_a_fresh_plex_session_before_loading_and_retains_fallbacks(self):
+        prefix = "/video/:/transcode/universal/"
+        prepared = set()
+
+        def handler(request, url):
+            sid = request.headers.get("X-Plex-Session-Identifier")
+            if url.path == prefix + "decision":
+                prepared.add(sid)
+                return 200, '<MediaContainer generalDecisionCode="1001"/>'
+            if url.path == prefix + "start.m3u8":
+                if sid not in prepared:
+                    return 400, "Missing playback decision"
+                return 200, f"#EXTM3U\n{prefix}session/{sid}/seg1.ts\n"
+            if url.path.endswith("/seg1.ts"):
+                self.assertIn(sid, prepared)
+                return 200, "fixture segment"
+            return None
+
+        calls = self.plex_transport(handler)
         await self.plugin.connect_local_server("test.invalid")
         settings = await self.plugin.set_settings({"over_game_pip": True})
+        server_id = settings["selected_server_id"]
         source = await self.plugin.get_media_source("31")
         url = source["streams"][0]["fallback_url"]
-        server_id = settings["selected_server_id"]
         selection = {"key": source["handoff_key"], "url": url}
-        rejected = await self.plugin.start_game_pip("31", server_id, source["quality"], 125, 50, False,
+        rejected = await self.plugin.start_game_pip("31", server_id, "auto", 80, 50, False,
                                                     reuse={**selection, "url": url + "&unrelated=1"})
         self.assertIn("error", rejected)
-        opened = await self.plugin.start_game_pip("31", server_id, source["quality"], 125, 50, False, reuse=selection)
+        opened = await self.plugin.start_game_pip("31", server_id, "auto", 80, 50, False,
+                                                  preferred_source="hls-proxy", reuse=selection)
         self.addAsyncCleanup(self.plugin.stop_game_pip, opened["id"])
         video = self.plugin._game_video
-        self.assertEqual(len(video.config["streams"]), 1)
-        route = video.config["streams"][0]["url"]
-        self.assertEqual(video.urls[route.removeprefix(f"/{video.id}/media/")], url)
-        video.update({"status": "paused", "position": 125, "stream_path": route})
-        resumed = await self.plugin.get_game_pip_resume_stream(opened["id"])
-        self.assertEqual(resumed["url"], url)
-        self.assertNotEqual(resumed["handoff_key"], source["handoff_key"])
+        streams = video.config["streams"]
+        self.assertEqual([stream["name"] for stream in streams], ["hls", "http"])
+        route = streams[0]["url"]
+        pip_url = video.urls[route.rsplit("/", 1)[1]]
+        original_query = parse_qs(urlsplit(url).query)
+        pip_query = parse_qs(urlsplit(pip_url).query)
+        sid = pip_query["session"][0]
+        self.assertNotEqual(sid, original_query["session"][0])
+        for name in ("path", "mediaIndex", "partIndex", "subtitles", "offset", "protocol"):
+            self.assertEqual(pip_query[name], original_query[name])
+        opener = build_opener(ProxyHandler({}))
+        for _ in range(2):
+            with opener.open(f"http://{video.address}{route}", timeout=3) as response:
+                self.assertEqual(response.headers.get_content_type(), "application/vnd.apple.mpegurl")
+                segment = response.read().decode().splitlines()[1]
+            with opener.open(f"http://{video.address}{segment}", timeout=3) as response:
+                self.assertEqual(response.read(), b"fixture segment")
+        paths = [urlsplit(request.url).path for _, request in calls if request.headers.get("X-Plex-Session-Identifier") == sid]
+        self.assertEqual(paths[:2], [prefix + "decision", prefix + "start.m3u8"])
+        self.assertEqual(paths.count(prefix + "decision"), 1)
+        video.update({"status": "ready", "stream_path": route, "position": 80, "applied_sequence": 0})
+        self.assertTrue(video.command("activate", 80, False))
+        video.update({"status": "paused", "stream_path": route, "position": 80.5, "applied_sequence": 1})
+        self.assertEqual(video.snapshot()["source"], "hls")
+        self.assertTrue(video.snapshot()["settled"])
+        self.assertTrue(video.command("seek", 100, False))
+        video.update({"status": "paused", "position": 81, "seek_sequence": 0, "applied_sequence": 1})
+        self.assertEqual(video.snapshot()["position"], 100)
+        self.assertFalse(video.snapshot()["settled"])
+        video.update({"status": "paused", "position": 100, "seek_sequence": 1, "applied_sequence": 2})
+        self.assertTrue(video.snapshot()["settled"])
 
-    def test_pip_falls_back_when_handoff_manifest_has_an_unrelated_origin(self):
-        manifest = b"#EXTM3U\nhttp://another.invalid/video/:/transcode/universal/session/foreign/seg1.ts\n"
-        video, _upstream = self.pip_video(active_manifest=manifest)
-        self.assertIsNone(video.handoff_manifest)
-        self.assertEqual([stream["name"] for stream in video.config["streams"]], ["hls"])
+    def test_pip_blocks_foreign_plex_playlist_origins_and_state_requests(self):
+        from video_pip import GameVideo
+
+        upstream = "http://test.invalid:32400/video/:/transcode/universal/start.m3u8"
+        plex = SimpleNamespace(base_url="http://test.invalid:32400", token="")
+        video = GameVideo(plex, {"streams": [{"kind": "hls", "url": upstream}]}, 80, 50, False)
+        self.addCleanup(video.close)
+        with self.assertRaises(ValueError):
+            video._playlist(upstream, b"#EXTM3U\nhttp://another.invalid/video/:/transcode/seg1.ts\n")
+        video.start()
+        opener = build_opener(ProxyHandler({}))
+        with self.assertRaises(HTTPError) as rejected:
+            opener.open(Request(f"{video.url}state", data=b'{}', headers={"Origin": "https://example.invalid"}), timeout=3)
+        self.assertEqual(rejected.exception.code, 404)
+        rejected.exception.close()

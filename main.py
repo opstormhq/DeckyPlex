@@ -114,7 +114,11 @@ VIDEO_QUALITY = {
 VIDEO_CAPTION_SIZES = range(75, 226, 5)
 VIDEO_PLAYBACK_TOGGLES = ("video_caption_auto_sync", "video_boost_dialog", "video_normalize_loudness")
 VIDEO_PLAYBACK_PREFERENCES = ("video_caption_size", *VIDEO_PLAYBACK_TOGGLES)
-VIDEO_DIRECT_AUDIO = {"mp4": {"aac", "mp3"}, "m4v": {"aac", "mp3"}, "webm": {"opus", "vorbis"}}
+VIDEO_DIRECT_AUDIO = {
+    "mp4": {"aac", "mp3", "opus", "flac", "alac"}, "m4v": {"aac", "mp3"},
+    "mov": {"aac", "mp3", "alac"}, "webm": {"opus", "vorbis"},
+    "mkv": {"aac", "mp3", "opus", "vorbis", "flac"},
+}
 MUSIC_BROWSER_TABS = {"artists", "albums", "tracks", "recent", "recentlyAdded", "playlists"}
 
 
@@ -1770,12 +1774,10 @@ class PlexHTTP:
             return {"streams": [{"kind": "image", "url": url} for url in images]}
 
         resolution, bitrate = VIDEO_QUALITY.get(quality, VIDEO_QUALITY["auto"])
-        if quality == "auto":
-            width = getattr(primary_media, "width", None)
-            height = getattr(primary_media, "height", None)
-            if width and height:
-                resolution = f"{width}x{height}"
-            bitrate = getattr(primary_media, "bitrate", None) or None
+        width = getattr(primary_media, "width", None)
+        height = getattr(primary_media, "height", None)
+        if quality == "auto" and width and height:
+            resolution = f"{width}x{height}"
         audio_tracks = part.audioStreams() if part else []
         default_audio = next((track for track in audio_tracks if getattr(track, "default", False)),
                              audio_tracks[0] if audio_tracks else None)
@@ -1785,8 +1787,8 @@ class PlexHTTP:
         codec = str(getattr(audio, "codec", None) or getattr(primary_media, "audioCodec", "") or "").lower()
         video_codec = str(getattr(primary_media, "videoCodec", "") or "").lower()
         channels = getattr(audio, "channels", None) or getattr(primary_media, "audioChannels", None)
-        container = str(getattr(part, "container", "") or "").lower()
-        compatible_audio = not codec or (codec in VIDEO_DIRECT_AUDIO.get(container, ()) and (channels or 2) <= 2)
+        container = str(getattr(part, "container", None) or getattr(primary_media, "container", "") or "").lower()
+        compatible_audio = not codec or codec in VIDEO_DIRECT_AUDIO.get(container, ())
         preferences = {key: (preferences or DEFAULT_SETTINGS).get(key, DEFAULT_SETTINGS[key])
                        for key in VIDEO_PLAYBACK_PREFERENCES}
         subtitle_is_text = bool(subtitle and subtitle.codec in ("srt", "ass", "ssa", "vtt", "webvtt", "smi", "txt", "mov_text", "tx3g"))
@@ -1806,26 +1808,31 @@ class PlexHTTP:
         if can_normalize and preferences["video_normalize_loudness"]:
             audio_options["normalizeLoudness"] = 1
 
-        def transcode(protocol, container, session_id, copy_video=False, copy_audio=False):
+        def transcode(protocol, container, session_id, copy_video=False, copy_audio=False, target_codec="h264"):
             options = {**video_options, **audio_options}
             if quality == "adaptive" and protocol == "hls":
                 options["autoAdjustQuality"] = 1
-            return item.getStreamURL(protocol=protocol, mediaIndex=media_index, directPlay=0,
+            profile = ("add-transcode-target(type=videoProfile&context=streaming&"
+                       f"protocol={protocol}&container={container}&videoCodec={target_codec}&audioCodec=aac&replace=true)")
+            if resolution and quality == "auto":
+                for axis, pixels in zip(("width", "height"), resolution.split("x")):
+                    profile += (f"+add-limitation(scope=videoTranscodeTarget&scopeName={target_codec}&scopeType=videoCodec&"
+                                f"context=streaming&protocol={protocol}&type=upperBound&name=video.{axis}&value={pixels}&replace=true)")
+            # All transcoded sessions start at the file origin. The player seeks on that timeline.
+            return item.getStreamURL(protocol=protocol, mediaIndex=media_index, directPlay=0, offset=0,
                                      directStream=int(copy_video), directStreamAudio=int(copy_audio),
                                      subtitles="burn" if subtitle else "none",
                                      audioChannelCount=2, partIndex=0 if len(parts) == 1 else -1,
-                                     videoResolution=(resolution or "") if not copy_video else "",
-                                     maxVideoBitrate=bitrate if not copy_video else None,
-                                     videoBitrate=bitrate if not copy_video else None,
+                                     videoResolution=resolution or "",
+                                     maxVideoBitrate=bitrate, videoBitrate=bitrate,
+                                     videoQuality=99 if quality == "auto" else None,
                                      # Older PMS releases use the session parameter sent by Plex for Kodi.
                                      transcodeSessionId=session_id, session=session_id,
                                      **options,
                                      **{"X-Plex-Client-Identifier": self.sdk._headers()["X-Plex-Client-Identifier"],
                                         "X-Plex-Session-Identifier": session_id,
                                         "X-Plex-Client-Profile-Name": "Generic",
-                                        "X-Plex-Client-Profile-Extra":
-                                            "add-transcode-target(type=videoProfile&context=streaming&"
-                                            f"protocol={protocol}&container={container}&videoCodec=h264&audioCodec=aac&replace=true)"})
+                                        "X-Plex-Client-Profile-Extra": profile})
 
         hls_url = transcode("hls", "mpegts", str(uuid.uuid4()))
         # The SDK builds a manifest path. Use the documented binary HTTP
@@ -1835,13 +1842,16 @@ class PlexHTTP:
         streams = [{"kind": "hls", "url": hls_url, "fallback_url": transcode("hls", "mpegts", str(uuid.uuid4()))},
                    {"kind": "http", "url": mp4_url}]
         if quality == "auto" and len(parts) == 1 and not subtitle:
-            if not audio_options and container in VIDEO_DIRECT_AUDIO and compatible_audio and audio is default_audio:
-                streams.insert(0, {"kind": "direct", "url": direct_url})
-            elif video_codec == "h264":
-                # Preserve H.264 in the compatibility stream where Plex can copy it. Convert incompatible audio to AAC.
-                copy_audio = not audio_options and codec in ("aac", "mp3") and (channels or 2) <= 2
+            if video_codec in ("h264", "hevc"):
+                # These are video codecs supported by the bundled HLS transport.
+                # HEVC is only attempted when the renderer can decode it.
+                copy_audio = not audio_options and codec == "aac" and (channels or 2) <= 2
                 streams.insert(0, {"kind": "hls", "mode": "direct-stream" if copy_audio else "audio-conversion",
-                                   "url": transcode("hls", "mpegts", str(uuid.uuid4()), copy_video=True, copy_audio=copy_audio)})
+                                   "video_codec": video_codec,
+                                   "url": transcode("hls", "mpegts", str(uuid.uuid4()), copy_video=True,
+                                                    copy_audio=copy_audio, target_codec=video_codec)})
+            if not audio_options and container in VIDEO_DIRECT_AUDIO and compatible_audio and audio is default_audio:
+                streams.insert(0, {"kind": "direct", "video_codec": video_codec, "url": direct_url})
         logger.info("Video source item=%d quality=%s container=%s video=%s audio=%s channels=%s candidates=%s audio_options=%s",
                     int(rating_key), quality, re.sub(r"[^a-z0-9_-]", "", container)[:32] or "unknown",
                     re.sub(r"[^a-z0-9_-]", "", video_codec)[:32] or "unknown",
@@ -1868,8 +1878,43 @@ class PlexHTTP:
                 "caption_offset_ms": int(subtitle._data.get("offset") or 0) if can_offset else None,
                 "boost_dialog_supported": can_boost, "normalize_loudness_supported": can_normalize,
                 "video_codec": video_codec, "audio_codec": codec, "channels": channels, "container": container,
-                "bitrate": getattr(primary_media, "bitrate", None), "chapters": chapters,
+                "width": width, "height": height, "bitrate": getattr(primary_media, "bitrate", None), "chapters": chapters,
                 "preview_url": self.sdk.url(preview_path, includeToken=True) if preview_path else ""}
+
+    def prepare_video_transcode(self, upstream):
+        url = urllib.parse.urlsplit(upstream)
+        if url.path not in ("/video/:/transcode/universal/start.m3u8", "/video/:/transcode/universal/start.mp4"):
+            return
+        query = dict(urllib.parse.parse_qsl(url.query))
+        if not query.get("transcodeSessionId"):
+            return
+        headers = {"Accept": "application/xml"}
+        for name in tuple(query):
+            if name.startswith("X-Plex-"):
+                value = query.pop(name)
+                if name != "X-Plex-Token":
+                    headers[name] = value
+        try:
+            response = self.sdk.query("/video/:/transcode/universal/decision", headers=headers, params=query, timeout=3)
+            if response is None:
+                return
+            decisions = {}
+            for media in response.iter("Media"):
+                video = media.get("videoDecision")
+                audio = media.get("audioDecision")
+                if video in ("copy", "transcode"):
+                    decisions["video"] = video
+                if audio in ("copy", "transcode"):
+                    decisions["audio"] = audio
+                if decisions:
+                    break
+            code = response.get("generalDecisionCode", "")
+            logger.info("Plex video decision media=%s code=%s video=%s audio=%s",
+                        query.get("mediaIndex"), code if code.isdecimal() else "-",
+                        decisions.get("video", "-"), decisions.get("audio", "-"))
+            return decisions
+        except Exception as error:
+            logger.info("Plex video decision unavailable (%s)", _plex_error_code(error))
 
     def set_video_stream(self, rating_key: str, media_index: int, kind: str, stream_id: int,
                          offset_ms: Optional[int] = None):
@@ -3729,8 +3774,8 @@ class Plugin:
                 return {"error": "Could not reach Plex to prepare this video. Try again."}
             return {"error": "Plex could not prepare this item for playback."}
 
-    async def prepare_video_transcode(self, handoff_key: str, session_id: str) -> None:
-        """Ask PMS for a playback decision for a stream generated for the current server."""
+    async def prepare_video_transcode(self, handoff_key: str, session_id: str):
+        """Ask PMS for a decision for a known stream on the current server."""
         if not isinstance(handoff_key, str) or not isinstance(session_id, str) or not session_id:
             return
         saved = (self._video_handoff_sources or {}).get(handoff_key)
@@ -3742,34 +3787,12 @@ class Plugin:
             return
         for stream in source["streams"]:
             for field in ("url", "fallback_url"):
-                url = urllib.parse.urlsplit(stream.get(field, ""))
-                if url.path not in ("/video/:/transcode/universal/start.m3u8", "/video/:/transcode/universal/start.mp4"):
+                upstream = stream.get(field)
+                if not upstream or dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(upstream).query)).get("transcodeSessionId") != session_id:
                     continue
-                query = dict(urllib.parse.parse_qsl(url.query))
-                if query.get("transcodeSessionId") != session_id:
-                    continue
-                headers = {"Accept": "application/xml"}
-                for name in tuple(query):
-                    if name.startswith("X-Plex-"):
-                        value = query.pop(name)
-                        if name != "X-Plex-Token":
-                            headers[name] = value
-                def decide():
-                    plex = self._plex_for_settings(settings)
-                    if not plex:
-                        return
-                    response = plex.sdk.query("/video/:/transcode/universal/decision",
-                                              headers=headers, params=query, timeout=3)
-                    if response is not None:
-                        codes = [response.get(key, "") for key in (
-                            "generalDecisionCode", "transcodeDecisionCode", "directPlayDecisionCode")]
-                        logger.info("Plex video decision item=%s general=%s transcode=%s direct=%s",
-                                    identity[3], *(code if code.isdecimal() else "-" for code in codes))
-                try:
-                    await asyncio.to_thread(decide)
-                except Exception as error:
-                    logger.info("Plex video decision unavailable for item %s (%s)", identity[3], _plex_error_code(error))
-                return
+                plex = await asyncio.to_thread(self._plex_for_settings, settings)
+                if plex:
+                    return await asyncio.to_thread(plex.prepare_video_transcode, upstream)
 
     async def set_video_stream(self, rating_key: str, server_id: str, index: int, kind: str, stream_id: int,
                                offset_ms: Optional[int] = None) -> Dict[str, Any]:
@@ -3840,28 +3863,13 @@ class Plugin:
             logger.debug("Could not read Plex episode queue error=%s", type(error).__name__)
             return []
 
-    def _find_video_handoff(self, reuse, identity):
-        if not isinstance(reuse, dict) or not isinstance(reuse.get("key"), str):
-            return None, None
-        url = reuse.get("url")
-        if not isinstance(url, str) or not url:
-            return None, None
-        manifest = reuse.get("manifest")
-        saved = (self._video_handoff_sources or {}).get(reuse["key"])
-        if not saved or saved[0] != identity:
-            return None, None
-        source = saved[1]
-        for stream in source["streams"]:
-            if url not in (stream.get("url"), stream.get("fallback_url")):
-                continue
-            selected = {field: stream[field] for field in ("kind", "mode") if field in stream}
-            selected["url"] = url
-            playlist = None
-            if (stream["kind"] == "hls" and isinstance(manifest, str) and len(manifest) <= 65536
-                    and manifest.lstrip("\ufeff").startswith("#EXTM3U")):
-                playlist = (url, manifest.encode())
-            return {**source, "streams": [selected]}, playlist
-        return None, None
+    def _valid_video_handoff(self, handoff, identity):
+        if not isinstance(handoff, dict) or not isinstance(handoff.get("key"), str):
+            return False
+        saved = (self._video_handoff_sources or {}).get(handoff["key"])
+        url = handoff.get("url")
+        return bool(saved and saved[0] == identity and isinstance(url, str) and url
+                    and any(url in (stream.get("url"), stream.get("fallback_url")) for stream in saved[1]["streams"]))
 
     async def start_game_pip(self, rating_key: str, server_id: str, quality: str, position: float,
                              volume: float, muted: bool, replacing_id: str = "", preferred_source: str = "",
@@ -3879,7 +3887,7 @@ class Plugin:
         if replacing_id and not previous:
             return {"error": "The over-game video has already closed."}
         revision = self._game_video_revision
-        plex = await asyncio.to_thread(self._get_plex)
+        plex = await asyncio.to_thread(self._plex_for_settings, settings)
         if not plex:
             return {"error": "Not connected to Plex server."}
         try:
@@ -3891,16 +3899,14 @@ class Plugin:
                 raise ValueError("Invalid video version.")
             identity = self._video_source_identity(settings, self._get_plex_server_url(settings),
                                                    rating_key, quality, media_index)
-            source, manifest = self._find_video_handoff(reuse, identity)
-            if source is None:
-                if reuse is not None:
-                    return {"error": "Could not reuse the active video stream. Reopen the video and try Pop out again."}
-                source = await asyncio.wait_for(self._read_video_source(plex, settings, rating_key, quality, media_index), 18)
+            if reuse is not None and not self._valid_video_handoff(reuse, identity):
+                return {"error": "The Plex playback settings changed. Reopen the video and try Pop out again."}
+            source = await asyncio.wait_for(self._read_video_source(plex, settings, rating_key, quality, media_index), 18)
             if revision != self._game_video_revision or self._game_video is not previous:
                 return {"error": "The over-game video request was canceled."}
             if not source.get("streams") or source["streams"][0]["kind"] == "image":
                 return {"error": "Over-game picture-in-picture requires a video."}
-            video = GameVideo(plex, source, position, volume, muted, preferred_source, manifest, source_identity=identity)
+            video = GameVideo(plex, source, position, volume, muted, preferred_source)
             video.start()
             self._game_video = video
             if previous:
@@ -3912,25 +3918,6 @@ class Plugin:
             logger.warning("Could not prepare PiP item=%s error=%s",
                            rating_key if str(rating_key).isdecimal() else "invalid", type(error).__name__)
             return {"error": "Could not prepare the Plex stream for over-game picture-in-picture."}
-
-    async def get_game_pip_resume_stream(self, video_id: str) -> Optional[Dict[str, str]]:
-        video = self._game_video
-        settings = _load_settings()
-        if not video or video.id != video_id or not video.source_identity:
-            return None
-        if video.source_identity[:3] != (settings["selected_server_id"], settings["plex_token"], self._get_plex_server_url(settings)):
-            return None
-        active = video.fullscreen_stream()
-        if not active:
-            return None
-        stream, manifest = active
-        key = self._remember_video_handoff(video.source_identity, {
-            "streams": [stream], "duration_ms": round(video.media_duration * 1000),
-        })
-        result = {**stream, "handoff_key": key}
-        if manifest:
-            result["manifest"] = manifest
-        return result
 
     async def get_game_pip_status(self, video_id: str) -> Dict[str, Any]:
         video = self._game_video
