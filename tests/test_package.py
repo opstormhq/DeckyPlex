@@ -444,12 +444,18 @@ class PackageTests(unittest.IsolatedAsyncioTestCase):
         with opener.open(report({"status": "ready", "position": 125}, f"http://{video.address}"), timeout=3):
             pass
         self.assertTrue(video.command("activate", 125, True))
-        video.update({"status": "paused", "stream_path": route, "position": 128, "seek_sequence": 1})
+        video.update({"status": "paused", "stream_path": route, "position": 128, "seek_sequence": 1,
+                      "applied_sequence": 1})
         self.assertEqual(video.snapshot()["position"], 128)
+        self.assertTrue(video.snapshot()["settled"])
         self.assertEqual(video.fullscreen_hls(), (upstream, manifest.decode()))
         self.assertTrue(video.command("seek", 210, False))
-        video.update({"status": "paused", "stream_path": route, "position": 130, "seek_sequence": 1})
+        video.update({"status": "paused", "stream_path": route, "position": 130, "seek_sequence": 1,
+                      "applied_sequence": 1})
         self.assertEqual(video.snapshot()["position"], 210, "stale position messages cannot undo a seek")
+        self.assertFalse(video.snapshot()["settled"])
+        video.update({"status": "paused", "position": 210, "seek_sequence": 2, "applied_sequence": 2})
+        self.assertTrue(video.snapshot()["settled"])
 
     def test_pip_falls_back_when_handoff_manifest_has_an_unrelated_origin(self):
         manifest = b"#EXTM3U\nhttp://another.invalid/video/:/transcode/universal/session/foreign/seg1.ts\n"

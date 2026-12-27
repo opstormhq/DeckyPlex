@@ -318,6 +318,7 @@ export function MediaViewer({
   const upNextRef = useRef<HTMLDivElement>(null);
   const optionsOrigin = useRef<'settings' | 'captions' | null>(null);
   const offset = useRef(initialPlayback?.position ?? initialPosition ?? 0);
+  const returningFromPiP = useRef(initialPlayback?.fromGamePip === true);
   const failedStreams = useRef<string[]>([]);
   const firstSource = useRef(true);
   const workingQuality = useRef('');
@@ -733,6 +734,7 @@ export function MediaViewer({
     let sought = false;
     let hls: Hls | null = null;
     const initialPosition = offset.current;
+    const returning = returningFromPiP.current;
     const quality = media?.quality || requestedQuality || 'auto';
     const source = sourceName;
     let startupStage = stream.kind === 'hls' ? 'manifest' : 'metadata';
@@ -788,16 +790,17 @@ export function MediaViewer({
       }
       if (starting) return;
       const target = targetPosition();
-      const distance = Math.abs(video.currentTime - target);
-      if (target > 0 && distance > 2) {
+      const distance = Math.abs(video.currentTime - (returning ? initialPosition : target));
+      if ((target > 0 || returning) && distance > (returning ? 1 : 2)) {
+        if (returning) startupStage = 'position';
         if (!sought && Array.from({ length: video.seekable.length }, (_, index) => index)
           .some(index => video.seekable.start(index) <= target && target < video.seekable.end(index))) {
           sought = true;
           video.currentTime = target;
           return;
         }
-        // HLS can start on a nearby keyframe before the exact seek target is buffered.
-        if (!hls || distance > (hls.levels[hls.currentLevel]?.details?.targetduration || 2)) return;
+        // Regular seeks can start on a nearby keyframe. PiP returns must stay within a second.
+        if (returning || !hls || distance > (hls.levels[hls.currentLevel]?.details?.targetduration || 2)) return;
       }
       starting = true;
       if (playAfterLoad.current && video.paused) {
@@ -815,6 +818,7 @@ export function MediaViewer({
       }
       if (!active || failed) return;
       succeeded = true;
+      returningFromPiP.current = false;
       window.clearTimeout(timeout);
       setLoading(false);
       if (initialPlayback) finishPausedVideoResume(initialPlayback);
@@ -859,6 +863,7 @@ export function MediaViewer({
             if (active) handoffManifest.current = text;
           }),
         });
+        if (returning) hls.on(Hls.Events.BUFFER_APPENDED, onCanPlay);
         hls.on(Hls.Events.MANIFEST_PARSED, () => {
           if (!active || failed || succeeded) return;
           startupStage = 'segments';

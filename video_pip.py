@@ -51,6 +51,7 @@ class GameVideo:
         self.updated = time.monotonic()
         self.status = "waiting"
         self.committed = False
+        self.applied_sequence = None
         self.diagnostic = ""
         self.upstream_error = ""
         self.position = _seconds(position)
@@ -166,7 +167,9 @@ class GameVideo:
             status = "error" if self.closed.is_set() else self.status
             code = ".".join(filter(None, (self.diagnostic, self.upstream_error)))
             return {"status": status, "position": self.position, "duration": self.duration,
-                    "code": code[-96:], "committed": self.committed}
+                    "code": code[-96:], "committed": self.committed,
+                    "settled": self.applied_sequence == self.control["sequence"],
+                    "playRequested": self.control["playing"]}
 
     def remember_hls_manifest(self, upstream, content):
         if not self.source_identity or not self.plex.local_connection or len(content) > 65536 or upstream not in self.hls_urls.values():
@@ -199,6 +202,7 @@ class GameVideo:
                     self.committed = self.committed or data.get("applied_sequence") == self.control["sequence"]
                 if data.get("seek_sequence", 0) == self.control["seek_sequence"]:
                     self.position = _seconds(data.get("position"))
+                    self.applied_sequence = data.get("applied_sequence")
                 self.duration = self.media_duration or _seconds(data.get("duration")) or self.duration
                 code = data.get("code")
                 if isinstance(code, str) and re.fullmatch(r"[a-zA-Z0-9_.:-]{0,96}", code):
