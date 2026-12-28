@@ -276,7 +276,7 @@ function plexHlsLoader(manifest: URL, proxy: boolean, localConnection: boolean) 
 export function MediaViewer({
   item, subtitle, photo, initialVolume, saveVolume, initialPlayback, initialPosition, initialPresentation, close, minimized, onMinimizedChange, episodes, episodeQueueReady,
   playEpisode, removeEpisode, onPlaying,
-  overGamePip, browserOrigin, autoplay = true, lightTheme = false,
+  overGamePip, browserOrigin, onPipTransferred, autoplay = true, lightTheme = false,
 }: {
   item: VideoItem;
   subtitle?: string;
@@ -296,6 +296,7 @@ export function MediaViewer({
   onPlaying: () => void;
   overGamePip: boolean;
   browserOrigin?: VideoBrowserOrigin;
+  onPipTransferred?: () => void;
   lightTheme?: boolean;
   autoplay?: boolean;
 }) {
@@ -1219,7 +1220,7 @@ export function MediaViewer({
       transferred.current = true;
       close();
     } catch (error) {
-      if (!attempt.signal.aborted) {
+      if (!attempt.signal.aborted && !transferred.current) {
         if (released) {
           offset.current = position;
           preferredSource.current = sourceName;
@@ -1233,6 +1234,13 @@ export function MediaViewer({
     } finally {
       handoff.current = null;
       if (!transferred.current) setPipLoading(false);
+    }
+    if (transferred.current && onPipTransferred) {
+      try {
+        onPipTransferred();
+      } catch {
+        void toaster.toast({ title: 'DeckyPlex', body: 'PiP is playing. Steam could not switch back to the game.' });
+      }
     }
   };
 
