@@ -210,7 +210,9 @@ function App() {
     loadMusicArtwork: async () => '',
   };
   return <HostContext.Provider value={player}>
-    {screen === 'settings' ? <SettingsPage /> : screen === 'browser' || screen === 'pip-library' ? <BrowserPage /> : screen === 'scrubber' ? (
+    {screen === 'settings' ? <SettingsPage /> : screen === 'browser' || screen === 'pip-library' ? (
+      <BrowserPage onBack={params.has('inGame') ? record('back to game') : undefined} />
+    ) : screen === 'scrubber' ? (
       <main className="fixture-scrubber">
         <VideoScrubber position={position} duration={600} seek={value => { actions.push(['seek', value]); setPosition(value); }} />
         <button>Next control</button>
@@ -239,5 +241,6 @@ window.fixture.expandPip = async () => {
 root.render(screen === 'pip' || screen === 'pip-return' ? <GamePipHost /> : screen === 'pip-viewer' || screen === 'pip-roundtrip' ? <>
   <GamePipHost />
   <MediaViewer item={sampleFilm} initialPosition={Number(params.get('position') ?? 10)} initialVolume={50} overGamePip episodes={[]} episodeQueueReady
-    saveVolume={record('save volume')} close={record('close viewer')} onPlaying={record('viewer playing')} />
+    saveVolume={record('save volume')} close={record('close viewer')} onPlaying={record('viewer playing')}
+    onPipTransferred={record('return to game after PiP')} />
 </> : <>{screen === 'pip-library' && <GamePipHost />}<App /></>);

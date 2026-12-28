@@ -158,18 +158,24 @@ function focusForDirection(target: HTMLElement, event: Event, navigation?: Gamep
   playNavigationSound(event);
 }
 
-export function BrowserPage() {
+interface BrowserNavigation {
+  onBack?: () => void;
+  onPipTransferred?: () => void;
+}
+
+export function BrowserPage({ onBack, onPipTransferred }: BrowserNavigation) {
   const { playTrack, readMusicPlaybackTarget, playRemoteQueue, beginPlaybackRequest, remoteMode, remoteTargetSelected, remotePlayerName,
     addToQueue, playbackState, pause, localVolume, setLocalVolume } = usePlayer();
   return <LibraryBrowser {...{ playTrack, readMusicPlaybackTarget, playRemoteQueue, beginPlaybackRequest, remoteTargetSelected, remotePlayerName,
-    addToQueue, pause, localVolume, setLocalVolume }} localMusicPlaying={!remoteMode && playbackState === 'playing'} />;
+    addToQueue, pause, localVolume, setLocalVolume }} localMusicPlaying={!remoteMode && playbackState === 'playing'}
+    onBack={onBack} onPipTransferred={onPipTransferred} />;
 }
 
 type BrowserPlayback = Pick<ReturnType<typeof usePlayer>, 'playTrack' | 'readMusicPlaybackTarget' | 'playRemoteQueue' | 'beginPlaybackRequest'
-  | 'remoteTargetSelected' | 'remotePlayerName' | 'addToQueue' | 'pause' | 'localVolume' | 'setLocalVolume'> & { localMusicPlaying: boolean };
+  | 'remoteTargetSelected' | 'remotePlayerName' | 'addToQueue' | 'pause' | 'localVolume' | 'setLocalVolume'> & { localMusicPlaying: boolean } & BrowserNavigation;
 const LibraryBrowser = memo(function LibraryBrowser({
   playTrack, readMusicPlaybackTarget, playRemoteQueue, beginPlaybackRequest, remoteTargetSelected, remotePlayerName, addToQueue,
-  localMusicPlaying, pause, localVolume, setLocalVolume,
+  localMusicPlaying, pause, localVolume, setLocalVolume, onBack, onPipTransferred,
 }: BrowserPlayback) {
   const pipEpisodeQueue = useGamePipEpisodeQueue();
   const [activeTab, setActiveTab] = useState<BrowserTab>('artists');
@@ -508,6 +514,10 @@ const LibraryBrowser = memo(function LibraryBrowser({
       goBack();
       return;
     }
+    if (onBack) {
+      onBack();
+      return;
+    }
     if (focusZone.current === 'content') {
       window.setTimeout(() => {
         Array.from(sidebarRef.current?.querySelectorAll<HTMLElement>('[data-browser-tab]') || [])
@@ -527,7 +537,7 @@ const LibraryBrowser = memo(function LibraryBrowser({
       return;
     }
     Navigation.NavigateBack();
-  }, [history.length, goBack, activeTab, firstTabId, selectTab]);
+  }, [history.length, goBack, activeTab, firstTabId, selectTab, onBack]);
 
   useEffect(() => {
     const onBackKey = (event: KeyboardEvent) => {
@@ -2547,7 +2557,7 @@ const LibraryBrowser = memo(function LibraryBrowser({
         subtitle={viewerItem.grandparentTitle || viewerItem.parentTitle}
         photo={viewerItem.type === 'photo'} initialVolume={localVolume} saveVolume={setLocalVolume} initialPlayback={viewerResume}
         browserOrigin={viewerOrigin.current} initialPosition={viewerStartPosition}
-        initialPresentation={viewerPresentation} close={closeMedia}
+        initialPresentation={viewerPresentation} close={closeMedia} onPipTransferred={onPipTransferred}
         minimized={viewerMinimized} onMinimizedChange={(minimized, queue) => {
           setViewerMinimized(minimized);
           if (minimized) restoreBrowserFocus();

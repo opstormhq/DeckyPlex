@@ -1,4 +1,4 @@
-import { createContext, forwardRef, useContext, useImperativeHandle, useRef, useState } from 'react';
+import { createContext, forwardRef, useContext, useEffect, useImperativeHandle, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 
 export const HostContext = createContext(null);
@@ -47,11 +47,20 @@ export const Button = forwardRef(function Button({ children, disabled, focusable
     tabIndex={focusable === false ? -1 : undefined}>{children}</button>;
 });
 
-export const Focusable = forwardRef(function Focusable({ children, focusable, navRef, ...props }, forwardedRef) {
+export const Focusable = forwardRef(function Focusable({ children, focusable, navRef, onCancel, ...props }, forwardedRef) {
   const element = useRef(null);
   const actionable = Boolean(props.onClick || props.onActivate);
   useImperativeHandle(forwardedRef, () => element.current);
   useImperativeHandle(navRef, () => ({ TakeFocus: () => element.current?.focus({ preventScroll: true }) }));
+  useEffect(() => {
+    const node = element.current;
+    if (!onCancel || !node) return;
+    const onButtonDown = event => {
+      if (!event.defaultPrevented && event.detail?.button === GamepadButton.CANCEL) onCancel(event);
+    };
+    node.addEventListener('vgp_onbuttondown', onButtonDown);
+    return () => node.removeEventListener('vgp_onbuttondown', onButtonDown);
+  }, [onCancel]);
   return <div ref={element} {...domProps(props)} tabIndex={focusable === false || !actionable ? undefined : 0}
     onKeyDown={event => {
       props.onKeyDown?.(event);

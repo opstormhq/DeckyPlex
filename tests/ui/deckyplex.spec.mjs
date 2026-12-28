@@ -116,9 +116,13 @@ for (const opens of [true, false]) {
         ['control_game_pip', 'pip-fixture', 'activate', setup[1], false],
         ['control_game_pip', 'pip-fixture', 'commit', setup[1], true],
         ['close viewer'],
+        ['return to game after PiP'],
       ]));
+      const events = (await actions(page)).map(([name]) => name);
+      expect(events.indexOf('return to game after PiP')).toBeGreaterThan(events.indexOf('close viewer'));
     } else {
       await expect(page.getByText('PiP setup failed')).toBeVisible();
+      expect(await actions(page)).not.toContainEqual(['return to game after PiP']);
       await expect.poll(() => video.evaluate(element => element.currentTime)).toBeGreaterThan(setup[1]);
     }
     expect(errors).toEqual([]);
@@ -219,6 +223,17 @@ test('stopping fullscreen after a PiP round trip returns focus to the movie card
   await page.keyboard.press('Escape');
   await page.getByText('Stop playback', { exact: true }).click();
   await expect(movie).toBeFocused();
+  expect(errors).toEqual([]);
+});
+
+test('B from the library root returns to the game even with focus on a movie', async ({ page }) => {
+  const errors = await openFixture(page, 'pip-library', { composition: 'store', inGame: 'true' });
+  await page.locator('[data-browser-tab="library:2"]').focus();
+  const movie = page.locator('[data-browser-item-id="movie-0"]');
+  await movie.focus();
+  await expect(movie).toBeFocused();
+  expect(await press(page, 'CANCEL')).toBe(false);
+  await expect.poll(() => actions(page)).toContainEqual(['back to game']);
   expect(errors).toEqual([]);
 });
 
